@@ -68,37 +68,42 @@ try {
         $bitmap.Dispose()
     }
 
-    # ICO container with one PNG frame per size.
-    $output = New-Object System.IO.MemoryStream
-    $writer = New-Object System.IO.BinaryWriter($output)
-    $writer.Write([uint16]0)
-    $writer.Write([uint16]1)
-    $writer.Write([uint16]$frames.Count)
+    # ICO container holding one PNG frame per size. The bytes are assembled in a pre-sized
+    # buffer instead of via a BinaryWriter, which keeps it independent of PSObject overload
+    # resolution.
+    $count = $frames.Count
+    $total = 6 + 16 * $count
+    foreach ($frame in $frames) {
+        $total += $frame[1].Length
+    }
 
-    $offset = 6 + 16 * $frames.Count
+    $blob = [byte[]]::new($total)
+
+    # ICONDIR: reserved, type = 1 (icon), image count.
+    $blob[2] = 1
+    $blob[4] = [byte]$count
+
+    $headerPos = 6
+    $cursor = 6 + 16 * $count
     foreach ($frame in $frames) {
         $size = $frame[0]
         $data = $frame[1]
         $dimension = if ($size -ge 256) { 0 } else { $size }
-        $writer.Write([byte]$dimension)
-        $writer.Write([byte]$dimension)
-        $writer.Write([byte]0)
-        $writer.Write([byte]0)
-        $writer.Write([uint16]1)
-        $writer.Write([uint16]32)
-        $writer.Write([uint32]$data.Length)
-        $writer.Write([uint32]$offset)
-        $offset += $data.Length
+
+        # ICONDIRENTRY: 0 means 256 pixels for width/height.
+        $blob[$headerPos] = [byte]$dimension
+        $blob[$headerPos + 1] = [byte]$dimension
+        $blob[$headerPos + 4] = 1
+        $blob[$headerPos + 6] = 32
+        [BitConverter]::GetBytes([uint32]$data.Length).CopyTo($blob, $headerPos + 8)
+        [BitConverter]::GetBytes([uint32]$cursor).CopyTo($blob, $headerPos + 12)
+
+        $headerPos += 16
+        [System.Buffer]::BlockCopy($data, 0, $blob, $cursor, $data.Length)
+        $cursor += $data.Length
     }
 
-    foreach ($frame in $frames) {
-        $writer.Write($frame[1])
-    }
-
-    $writer.Flush()
-    [System.IO.File]::WriteAllBytes((Join-Path $root 'Assets\windowbouncer.ico'), $output.ToArray())
-    $writer.Dispose()
-    $output.Dispose()
+    [System.IO.File]::WriteAllBytes((Join-Path $root 'Assets\windowbouncer.ico'), $blob)
     Write-Host 'Icon rendered: Assets\windowbouncer.ico'
 
     dotnet publish -c $Configuration -r win-x64 -o $Output
