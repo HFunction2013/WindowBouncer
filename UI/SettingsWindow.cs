@@ -20,6 +20,23 @@ internal sealed class SettingsWindow : NativeWindow
 
     private const int ClientWidthDip = 560;
 
+    private static readonly string[] FieldLabels =
+    {
+        "Air drag k (1/s)",
+        "Restitution e (0..1)",
+        "Tangential friction (0..1)",
+        "Launch speed threshold (px/s)",
+        "Rest speed (px/s)",
+        "Speed cap (px/s)",
+        "Max flight time (s)",
+    };
+
+    private static readonly string[] ModeLabels =
+    {
+        "Solid obstacle (immovable)",
+        "Movable obstacle (two-body, mass = area)",
+    };
+
     private const string HintText =
         "Release a dragged window while the pointer still moves and it keeps gliding. " +
         "Speed decays as exp(-k*t), so k = 2.5 loses about 92 % of the velocity per second.\n" +
@@ -66,19 +83,37 @@ internal sealed class SettingsWindow : NativeWindow
             "Segoe UI");
 
         int margin = Scale(16);
-        int clientWidth = Scale(ClientWidthDip);
-        int hintWidth = clientWidth - 2 * margin;
         int hintTop = Scale(14);
         string hintText = HintText;
 
-        // The hint is measured with the real font, so no line can ever be clipped, whatever the
-        // DPI scale is. The dialog height follows from that measurement.
-        int hintHeight = MeasureTextHeight(hintText, _font, hintWidth);
+        // Every text is measured with the real font, so nothing can be clipped, whatever the DPI
+        // scale is: the label column, the combo box and the dialog width all follow the text.
+        int widestLabel = 0;
+        foreach (string label in FieldLabels)
+        {
+            widestLabel = Math.Max(widestLabel, MeasureLineWidth(label, _font));
+        }
+
+        int widestMode = 0;
+        foreach (string mode in ModeLabels)
+        {
+            widestMode = Math.Max(widestMode, MeasureLineWidth(mode, _font));
+        }
 
         int labelX = margin;
-        int controlX = Scale(300);
+        int controlX = Math.Max(Scale(300), labelX + widestLabel + Scale(16));
         int labelWidth = controlX - labelX - Scale(8);
         int controlWidth = Scale(140);
+        // Room for the drop-down arrow and a little padding around the longest entry.
+        int comboWidth = Math.Min(widestMode + Scale(44), Scale(520));
+        int clientWidth = Math.Max(
+            Scale(ClientWidthDip),
+            controlX + Math.Max(comboWidth, controlWidth) + margin);
+        int hintWidth = clientWidth - 2 * margin;
+
+        // The dialog height follows from the measured hint height.
+        int hintHeight = MeasureTextHeight(hintText, _font, hintWidth);
+
         int controlHeight = Scale(24);
         int rowStep = Scale(32);
         int rowsTop = hintTop + hintHeight + Scale(12);
@@ -111,13 +146,13 @@ internal sealed class SettingsWindow : NativeWindow
         _hint = Static(hintText, margin, hintTop, hintWidth, hintHeight);
 
         int rowY = rowsTop;
-        _editDrag = EditRow("Air drag k (1/s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
-        _editRestitution = EditRow("Restitution e (0..1)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
-        _editFriction = EditRow("Tangential friction (0..1)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
-        _editLaunchThreshold = EditRow("Launch speed threshold (px/s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
-        _editStopSpeed = EditRow("Rest speed (px/s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
-        _editMaxSpeed = EditRow("Speed cap (px/s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
-        _editMaxFlight = EditRow("Max flight time (s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editDrag = EditRow(FieldLabels[0], ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editRestitution = EditRow(FieldLabels[1], ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editFriction = EditRow(FieldLabels[2], ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editLaunchThreshold = EditRow(FieldLabels[3], ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editStopSpeed = EditRow(FieldLabels[4], ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editMaxSpeed = EditRow(FieldLabels[5], ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editMaxFlight = EditRow(FieldLabels[6], ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
 
         Static("Window collision model", labelX, rowY + Scale(4), labelWidth, Scale(20));
         _comboMode = NativeMethods.CreateWindowEx(
@@ -128,15 +163,20 @@ internal sealed class SettingsWindow : NativeWindow
             NativeMethods.WS_VSCROLL | (uint)NativeMethods.CBS_DROPDOWNLIST,
             controlX,
             rowY,
-            Scale(232),
+            comboWidth,
             controlHeight * 6,
             Handle,
             IntPtr.Zero,
             IntPtr.Zero,
             IntPtr.Zero);
         NativeMethods.SendMessage(_comboMode, NativeMethods.WM_SETFONT, _font, (IntPtr)1);
-        NativeMethods.SendMessage(_comboMode, NativeMethods.CB_ADDSTRING, IntPtr.Zero, "Solid obstacle (the hit window does not move)");
-        NativeMethods.SendMessage(_comboMode, NativeMethods.CB_ADDSTRING, IntPtr.Zero, "Movable obstacle (two-body impact, mass = area)");
+        foreach (string mode in ModeLabels)
+        {
+            NativeMethods.SendMessage(_comboMode, NativeMethods.CB_ADDSTRING, IntPtr.Zero, mode);
+        }
+
+        // A drop-down list is never wider than the closed box unless told so explicitly.
+        NativeMethods.SendMessage(_comboMode, NativeMethods.CB_SETDROPPEDWIDTH, (IntPtr)comboWidth, IntPtr.Zero);
         rowY += rowStep;
 
         _checkEnabled = NativeMethods.CreateWindowEx(
@@ -448,6 +488,23 @@ internal sealed class SettingsWindow : NativeWindow
         NativeMethods.SelectObject(dc, previous);
         NativeMethods.ReleaseDC(IntPtr.Zero, dc);
         return Math.Max(0, rect.Bottom - rect.Top) + 4;
+    }
+
+    /// <summary>Width a single line of text needs at the current font.</summary>
+    private static int MeasureLineWidth(string text, IntPtr font)
+    {
+        IntPtr dc = NativeMethods.GetDC(IntPtr.Zero);
+        IntPtr previous = NativeMethods.SelectObject(dc, font);
+        NativeMethods.RECT rect = new() { Left = 0, Top = 0, Right = 0, Bottom = 0 };
+        NativeMethods.DrawText(
+            dc,
+            text,
+            -1,
+            ref rect,
+            NativeMethods.DT_CALCRECT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX);
+        NativeMethods.SelectObject(dc, previous);
+        NativeMethods.ReleaseDC(IntPtr.Zero, dc);
+        return Math.Max(0, rect.Right - rect.Left);
     }
 
     private int Scale(int dip) => (int)Math.Round(dip * _scale);

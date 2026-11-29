@@ -384,7 +384,11 @@ internal static class NativeMethods
     public static extern int DrawText(IntPtr hdc, string lpchText, int nCount, ref RECT lpRect, uint uFormat);
 
     public const uint DT_WORDBREAK = 0x0010;
+    public const uint DT_SINGLELINE = 0x0020;
     public const uint DT_CALCRECT = 0x0400;
+    public const uint DT_NOPREFIX = 0x0800;
+
+    public const uint CB_SETDROPPEDWIDTH = 0x0160;
 
     // ---- Tray icon ------------------------------------------------------------------------
 
