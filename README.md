@@ -15,11 +15,13 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
 - **Window-to-window collisions.** Impact is resolved along the axis of least penetration and the
   normal velocity component is solved as a 1D impact with restitution `e`.
 - **Two collision models.**
-  - *Immovable wall* — the hit window behaves like an infinite mass.
-  - *Elastic two-body* — the hit window is pushed too; mass is proportional to window area.
+  - *Solid obstacle* (default) — the hit window behaves like an infinite mass and never moves.
+  - *Movable obstacle* — the hit window is pushed too; mass is proportional to window area.
     With `e = 1` the impact conserves both momentum and mechanical energy, with `e < 1`
-    the missing energy is absorbed.
-- **Desktop walls.** The virtual desktop boundary reflects the window with the same `e`.
+    the missing energy is absorbed. Only ordinary resizable application windows take part:
+    maximised windows, topmost windows, dialogs and shell chrome always stay solid.
+- **Monitor walls.** Each monitor's own edges reflect the window with the same `e`, so a window
+  never slides into the dead area of an uneven multi-monitor layout and disappears.
 - **Live settings** through the tray menu, persisted to `%APPDATA%\WindowBouncer\settings.json`.
 - **No hooks, no injected DLLs.** The drag is detected by observing the cursor and window
   rectangles, and windows are moved with `SetWindowPos`. Nothing is patched inside other processes.
@@ -45,6 +47,10 @@ Window mass is its screen area in px², so a large window barely slows down when
 small one — which is what "more mass" intuitively implies. The overlap is corrected along the
 impact normal so the windows never stay stuck inside each other.
 
+Windows the dragged window already overlapped when the flight started (a large window behind it, for
+example) are not obstacles until it has left them completely: a window cannot hit something it has
+been sitting on top of all along. That rule is what keeps a launch from turning into a wild bounce.
+
 ## Settings
 
 | Setting | Default | Meaning |
@@ -57,7 +63,7 @@ impact normal so the windows never stay stuck inside each other.
 | Rest speed (px/s) | 25 | Below this speed the window is considered at rest. |
 | Speed cap (px/s) | 8000 | Upper bound for the release velocity. |
 | Max flight time (s) | 15 | Positioning stops after this long even if the window still moves. |
-| Collision model | Elastic two-body | `Immovable wall` or `Elastic two-body` (see above). |
+| Collision model | Solid obstacle | `Solid obstacle` (nothing else moves) or `Movable obstacle` (two-body impact). |
 
 ## Usage
 
@@ -74,7 +80,10 @@ WindowBouncer.exe --settings
 
 Notes and limitations:
 
-- Maximised, minimised, DWM-cloaked windows and `WS_EX_TOOLWINDOW` palettes are ignored.
+- Maximised, minimised, DWM-cloaked windows, `WS_EX_TOOLWINDOW` palettes and shell chrome
+  (taskbar, desktop, notification overflow) are ignored entirely.
+- A window can never be parked outside the desktop: the desktop box clamp is applied after every
+  collision, and a hung or pinned window is never moved at all.
 - Only the position of a window is animated; size, z-order and focus are never changed.
 - Windows are repositioned with `SWP_ASYNCWINDOWPOS`, so a hung target application cannot block
   the simulation thread.

@@ -13,6 +13,11 @@ namespace WindowBouncer.Core;
 /// <c>v2' = ((m2 - e*m1)v2 + (1+e)m1*v1) / (m1+m2)</c>,
 /// which conserves momentum always and mechanical energy when <c>e = 1</c>.
 /// </para>
+/// <para>
+/// Two rules keep the world stable: a body never collides with a window it was already overlapping
+/// when its flight started (otherwise a maximised window behind it would throw it off screen), and
+/// the screen edges are resolved last so a window can never be pushed outside the desktop.
+/// </para>
 /// </summary>
 public sealed class Simulation
 {
@@ -36,7 +41,8 @@ public sealed class Simulation
             _exclude.Add(body.Hwnd);
         }
 
-        _cache.Refresh(now, _exclude, force);
+        double interval = _bodies.Count > 0 ? WindowCache.ActiveRefreshSeconds : WindowCache.IdleRefreshSeconds;
+        _cache.Refresh(now, _exclude, force, interval);
     }
 
     public void Launch(LaunchCandidate candidate, BouncerSettings settings, double now)
@@ -51,8 +57,21 @@ public sealed class Simulation
             return;
         }
 
+        // Fresh obstacle picture before seeding the ignore set.
+        RefreshObstacles(now, force: true);
+
         Vec2 velocity = candidate.Velocity.ClampedTo(settings.MaxSpeed);
-        _bodies.Add(new Body(candidate.Hwnd, candidate.Rect, velocity, MassOf(candidate.Rect)));
+        Body body = new(candidate.Hwnd, candidate.Rect, velocity, MassOf(candidate.Rect));
+
+        foreach (Obstacle obstacle in _cache.Obstacles)
+        {
+            if (obstacle.Hwnd != body.Hwnd && body.Rect.Intersects(obstacle.Rect))
+            {
+                body.Ignored.Add(obstacle.Hwnd);
+            }
+        }
+
+        _bodies.Add(body);
         RefreshObstacles(now, force: true);
     }
 
@@ -76,6 +95,7 @@ public sealed class Simulation
         {
             _clearRequested = false;
             _bodies.Clear();
+            _finished.Clear();
         }
 
         for (int i = _bodies.Count - 1; i >= 0; i--)
@@ -123,23 +143,39 @@ public sealed class Simulation
     /// <summary>Pushes the integrated positions to the window manager (one move per changed window).</summary>
     public void Apply()
     {
+        RectD bounds = _cache.Bounds;
+
         foreach (Body body in _bodies)
         {
-            ApplyPosition(body);
+            ApplyPosition(body, bounds);
         }
 
         foreach (Body body in _finished)
         {
-            ApplyPosition(body);
+            ApplyPosition(body, bounds);
         }
 
         _finished.Clear();
     }
 
-    private static void ApplyPosition(Body body)
+    private static void ApplyPosition(Body body, RectD bounds)
     {
+        if (!NativeMethods.IsWindow(body.Hwnd))
+        {
+            return;
+        }
+
         int x = (int)Math.Round(body.Rect.Left);
         int y = (int)Math.Round(body.Rect.Top);
+
+        // Hard guarantee: a window is never parked outside the virtual desktop.
+        int minX = (int)bounds.Left;
+        int minY = (int)bounds.Top;
+        int maxX = Math.Max(minX, (int)(bounds.Right - body.Rect.Width));
+        int maxY = Math.Max(minY, (int)(bounds.Bottom - body.Rect.Height));
+        x = Math.Clamp(x, minX, maxX);
+        y = Math.Clamp(y, minY, maxY);
+
         if (x == body.AppliedX && y == body.AppliedY)
         {
             return;
@@ -179,70 +215,119 @@ public sealed class Simulation
         {
             body.Rect = body.Rect.Offset(body.Velocity.X * h, body.Velocity.Y * h);
             body.Velocity *= Math.Exp(-drag * h);
-            ResolveWalls(body, bounds, settings);
+
+            // Obstacles first, desktop edges last: the edges have the final say about the position.
             ResolveObstacles(body, settings);
+            ResolveWalls(body, bounds, settings);
         }
     }
 
     private static void ResolveWalls(Body body, RectD bounds, BouncerSettings settings)
     {
-        if (body.Rect.Width > bounds.Width || body.Rect.Height > bounds.Height)
-        {
-            return;
-        }
-
         double e = Math.Clamp(settings.Restitution, 0, 1);
+        RectD monitor = ScreenMetrics.MonitorFor(body.Rect, bounds);
 
-        if (body.Rect.Left < bounds.Left)
+        if (body.Rect.Width <= monitor.Width)
         {
-            body.Rect = body.Rect.Offset(bounds.Left - body.Rect.Left, 0);
-            if (body.Velocity.X < 0)
+            if (body.Rect.Left < monitor.Left &&
+                !ScreenMetrics.HasNeighbour(monitor, -1, 0, body.Rect))
             {
-                body.Velocity = new Vec2(-body.Velocity.X * e, body.Velocity.Y);
+                body.Rect = body.Rect.Offset(monitor.Left - body.Rect.Left, 0);
+                if (body.Velocity.X < 0)
+                {
+                    body.Velocity = new Vec2(-body.Velocity.X * e, body.Velocity.Y);
+                }
             }
-        }
-        else if (body.Rect.Right > bounds.Right)
-        {
-            body.Rect = body.Rect.Offset(bounds.Right - body.Rect.Right, 0);
-            if (body.Velocity.X > 0)
+            else if (body.Rect.Right > monitor.Right &&
+                     !ScreenMetrics.HasNeighbour(monitor, 1, 0, body.Rect))
             {
-                body.Velocity = new Vec2(-body.Velocity.X * e, body.Velocity.Y);
+                body.Rect = body.Rect.Offset(monitor.Right - body.Rect.Right, 0);
+                if (body.Velocity.X > 0)
+                {
+                    body.Velocity = new Vec2(-body.Velocity.X * e, body.Velocity.Y);
+                }
             }
         }
 
-        if (body.Rect.Top < bounds.Top)
+        if (body.Rect.Height <= monitor.Height)
         {
-            body.Rect = body.Rect.Offset(0, bounds.Top - body.Rect.Top);
-            if (body.Velocity.Y < 0)
+            if (body.Rect.Top < monitor.Top &&
+                !ScreenMetrics.HasNeighbour(monitor, 0, -1, body.Rect))
             {
-                body.Velocity = new Vec2(body.Velocity.X, -body.Velocity.Y * e);
+                body.Rect = body.Rect.Offset(0, monitor.Top - body.Rect.Top);
+                if (body.Velocity.Y < 0)
+                {
+                    body.Velocity = new Vec2(body.Velocity.X, -body.Velocity.Y * e);
+                }
+            }
+            else if (body.Rect.Bottom > monitor.Bottom &&
+                     !ScreenMetrics.HasNeighbour(monitor, 0, 1, body.Rect))
+            {
+                body.Rect = body.Rect.Offset(0, monitor.Bottom - body.Rect.Bottom);
+                if (body.Velocity.Y > 0)
+                {
+                    body.Velocity = new Vec2(body.Velocity.X, -body.Velocity.Y * e);
+                }
             }
         }
-        else if (body.Rect.Bottom > bounds.Bottom)
+
+        // Last resort: even in exotic monitor layouts the window never leaves the desktop box.
+        body.Rect = ClampInto(body.Rect, bounds);
+    }
+
+    private static RectD ClampInto(RectD rect, RectD bounds)
+    {
+        double left = rect.Left;
+        double top = rect.Top;
+
+        if (rect.Width <= bounds.Width)
         {
-            body.Rect = body.Rect.Offset(0, bounds.Bottom - body.Rect.Bottom);
-            if (body.Velocity.Y > 0)
-            {
-                body.Velocity = new Vec2(body.Velocity.X, -body.Velocity.Y * e);
-            }
+            left = Math.Clamp(left, bounds.Left, bounds.Right - rect.Width);
         }
+
+        if (rect.Height <= bounds.Height)
+        {
+            top = Math.Clamp(top, bounds.Top, bounds.Bottom - rect.Height);
+        }
+
+        return rect.WithPosition(left, top);
     }
 
     private void ResolveObstacles(Body body, BouncerSettings settings)
     {
         foreach (Obstacle obstacle in _cache.Obstacles)
         {
+            if (obstacle.Hwnd == body.Hwnd)
+            {
+                continue;
+            }
+
+            if (body.Ignored.Count > 0 && body.Ignored.Contains(obstacle.Hwnd))
+            {
+                // Has the body left the window it started inside? Then it becomes solid again.
+                if (!body.Rect.Intersects(obstacle.Rect))
+                {
+                    body.Ignored.Remove(obstacle.Hwnd);
+                }
+
+                continue;
+            }
+
             if (!body.Rect.Intersects(obstacle.Rect))
             {
                 continue;
             }
 
-            Body? other = FindBody(obstacle.Hwnd, body);
-            if (other is null && settings.Mode == CollisionMode.TwoBody)
+            if (FindBody(obstacle.Hwnd, body) is not null)
             {
-                // The hit window becomes kinetic: mass proportional to its area.
-                other = new Body(obstacle.Hwnd, obstacle.Rect, Vec2.Zero, MassOf(obstacle.Rect));
-                _bodies.Add(other);
+                // Already kinetic: the body/body pass below uses its live rectangle.
+                continue;
+            }
+
+            Body? other = null;
+            if (settings.Mode == CollisionMode.TwoBody && obstacle.Movable)
+            {
+                other = Promote(obstacle);
             }
 
             ResolveCollision(body, obstacle.Rect, other, settings);
@@ -251,13 +336,52 @@ public sealed class Simulation
         for (int i = 0; i < _bodies.Count; i++)
         {
             Body other = _bodies[i];
-            if (ReferenceEquals(other, body) || !body.Rect.Intersects(other.Rect))
+            if (ReferenceEquals(other, body))
+            {
+                continue;
+            }
+
+            if (other.Ignored.Contains(body.Hwnd))
+            {
+                continue;
+            }
+
+            if (!body.Rect.Intersects(other.Rect))
             {
                 continue;
             }
 
             ResolveCollision(body, other.Rect, other, settings);
         }
+    }
+
+    /// <summary>
+    /// Turns a hit window into a body. Only ordinary application windows reach this point (see
+    /// <see cref="Obstacle.Movable"/>), so dialogs, maximised windows and shell chrome are never
+    /// repositioned behind the user's back.
+    /// </summary>
+    private Body? Promote(Obstacle obstacle)
+    {
+        if (!NativeMethods.IsWindow(obstacle.Hwnd) || NativeMethods.IsZoomed(obstacle.Hwnd))
+        {
+            return null;
+        }
+
+        Body body = new(obstacle.Hwnd, obstacle.Rect, Vec2.Zero, MassOf(obstacle.Rect));
+
+        // Everything it already overlaps stays intangible, exactly like for a launched window.
+        foreach (Obstacle other in _cache.Obstacles)
+        {
+            if (other.Hwnd != obstacle.Hwnd && body.Rect.Intersects(other.Rect))
+            {
+                body.Ignored.Add(other.Hwnd);
+            }
+        }
+
+        body.AppliedX = (int)Math.Round(obstacle.Rect.Left);
+        body.AppliedY = (int)Math.Round(obstacle.Rect.Top);
+        _bodies.Add(body);
+        return body;
     }
 
     /// <summary>
@@ -292,34 +416,48 @@ public sealed class Simulation
             penetration = penY;
         }
 
-        // Positional correction: separate the two rectangles along the impact normal.
-        body.Rect = body.Rect.Offset(
-            normal.X * (penetration + PenetrationSlop),
-            normal.Y * (penetration + PenetrationSlop));
+        // Positional correction along the impact normal.
+        double separation = penetration + PenetrationSlop;
+        if (other is null)
+        {
+            body.Rect = body.Rect.Offset(normal.X * separation, normal.Y * separation);
+        }
+        else
+        {
+            double half = separation * 0.5;
+            body.Rect = body.Rect.Offset(normal.X * half, normal.Y * half);
+            other.Rect = other.Rect.Offset(-normal.X * half, -normal.Y * half);
+        }
 
         double vn1 = body.Velocity.Dot(normal);
         Vec2 tangent1 = body.Velocity - normal * vn1;
 
-        if (vn1 >= 0)
-        {
-            // Already separating, only the overlap needed fixing.
-            return;
-        }
-
         double e = Math.Clamp(settings.Restitution, 0, 1);
         double friction = Math.Clamp(settings.CollisionFriction, 0, 1);
-        tangent1 *= 1 - friction;
 
         double newVn1;
         if (other is null)
         {
+            if (vn1 >= 0)
+            {
+                // Already separating: only the overlap needed fixing.
+                return;
+            }
+
             // Infinite mass: pure reflection with restitution.
             newVn1 = -e * vn1;
         }
         else
         {
             double vn2 = other.Velocity.Dot(normal);
+            if (vn1 - vn2 >= 0)
+            {
+                // The two windows are already moving apart.
+                return;
+            }
+
             Vec2 tangent2 = (other.Velocity - normal * vn2) * (1 - friction);
+            tangent1 *= 1 - friction;
 
             double m1 = Math.Max(1e-3, body.Mass);
             double m2 = Math.Max(1e-3, other.Mass);

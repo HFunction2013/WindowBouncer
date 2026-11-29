@@ -86,16 +86,17 @@ internal sealed class SettingsWindow : NativeWindow
             "Speed decays as exp(-k*t), so k = 2.5 loses about 92 % of the velocity per second.\n" +
             "Screen edges and other windows act as obstacles: the velocity along the collision " +
             "normal is resolved with restitution e, the tangential part is damped by the friction value.\n" +
-            "With e = 1 the two-body model conserves mechanical energy; with e < 1 part of it is absorbed.",
+            "With e = 1 the two-body model conserves mechanical energy; with e < 1 part of it is absorbed.\n" +
+            "Only ordinary resizable application windows can be pushed; maximised windows, dialogs and the shell stay solid.",
             margin,
             Scale(14),
             _clientWidth - 2 * margin,
-            Scale(92));
+            Scale(108));
 
         int labelX = margin;
         int controlX = Scale(300);
         int controlWidth = Scale(140);
-        int rowY = Scale(116);
+        int rowY = Scale(132);
         int rowStep = Scale(32);
         int controlHeight = Scale(24);
 
@@ -123,8 +124,8 @@ internal sealed class SettingsWindow : NativeWindow
             IntPtr.Zero,
             IntPtr.Zero);
         NativeMethods.SendMessage(_comboMode, NativeMethods.WM_SETFONT, _font, (IntPtr)1);
-        NativeMethods.SendMessage(_comboMode, NativeMethods.CB_ADDSTRING, IntPtr.Zero, "Immovable wall (infinite mass)");
-        NativeMethods.SendMessage(_comboMode, NativeMethods.CB_ADDSTRING, IntPtr.Zero, "Elastic two-body (mass = area)");
+        NativeMethods.SendMessage(_comboMode, NativeMethods.CB_ADDSTRING, IntPtr.Zero, "Solid obstacle (the hit window does not move)");
+        NativeMethods.SendMessage(_comboMode, NativeMethods.CB_ADDSTRING, IntPtr.Zero, "Movable obstacle (two-body impact, mass = area)");
         rowY += rowStep;
 
         _checkEnabled = NativeMethods.CreateWindowEx(

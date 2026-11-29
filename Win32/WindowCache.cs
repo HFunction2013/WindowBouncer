@@ -1,10 +1,20 @@
+using System.Runtime.InteropServices;
 using WindowBouncer.Core;
 
 namespace WindowBouncer.Win32;
 
-/// <summary>Virtual desktop rectangle in physical pixels (spans every monitor).</summary>
+/// <summary>
+/// Screen geometry in physical pixels. Windows must bounce off the edges of the monitor they are
+/// on, not off the bounding box of the whole desktop: with monitors of different heights that box
+/// contains areas no pixel is ever drawn on, and a window sent there simply disappears.
+/// </summary>
 internal static class ScreenMetrics
 {
+    private static readonly List<RectD> MonitorList = new(8);
+    private static readonly NativeMethods.MonitorEnumProc MonitorCallback = OnMonitor;
+    private static long _lastMonitorRefresh = long.MinValue;
+
+    /// <summary>Virtual desktop rectangle (spans every monitor).</summary>
     public static RectD VirtualScreen()
     {
         int x = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
@@ -13,42 +23,194 @@ internal static class ScreenMetrics
         int h = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
         return RectD.FromLtrb(x, y, x + Math.Max(1, w), y + Math.Max(1, h));
     }
+
+    /// <summary>Cached list of monitor rectangles (refreshed every two seconds).</summary>
+    public static IReadOnlyList<RectD> Monitors()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastMonitorRefresh > 2000 || MonitorList.Count == 0)
+        {
+            _lastMonitorRefresh = now;
+            MonitorList.Clear();
+            NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, MonitorCallback, IntPtr.Zero);
+            if (MonitorList.Count == 0)
+            {
+                MonitorList.Add(VirtualScreen());
+            }
+        }
+
+        return MonitorList;
+    }
+
+    /// <summary>
+    /// The monitor whose area a window belongs to: the one containing its centre, otherwise the one
+    /// it overlaps most, otherwise the virtual desktop.
+    /// </summary>
+    public static RectD MonitorFor(RectD rect, RectD fallback)
+    {
+        IReadOnlyList<RectD> monitors = Monitors();
+        double centreX = (rect.Left + rect.Right) * 0.5;
+        double centreY = (rect.Top + rect.Bottom) * 0.5;
+
+        foreach (RectD monitor in monitors)
+        {
+            if (centreX >= monitor.Left && centreX < monitor.Right &&
+                centreY >= monitor.Top && centreY < monitor.Bottom)
+            {
+                return monitor;
+            }
+        }
+
+        RectD best = fallback;
+        double bestOverlap = 0;
+        foreach (RectD monitor in monitors)
+        {
+            double overlapWidth = Math.Min(rect.Right, monitor.Right) - Math.Max(rect.Left, monitor.Left);
+            double overlapHeight = Math.Min(rect.Bottom, monitor.Bottom) - Math.Max(rect.Top, monitor.Top);
+            if (overlapWidth <= 0 || overlapHeight <= 0)
+            {
+                continue;
+            }
+
+            double overlap = overlapWidth * overlapHeight;
+            if (overlap > bestOverlap)
+            {
+                bestOverlap = overlap;
+                best = monitor;
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>True when another monitor sits directly next to the given monitor on that side.</summary>
+    public static bool HasNeighbour(RectD monitor, int dx, int dy, RectD body)
+    {
+        foreach (RectD other in Monitors())
+        {
+            bool adjacent = dx switch
+            {
+                -1 => Math.Abs(other.Right - monitor.Left) <= 4,
+                1 => Math.Abs(other.Left - monitor.Right) <= 4,
+                _ => false,
+            };
+
+            bool verticallyAdjacent = dy switch
+            {
+                -1 => Math.Abs(other.Bottom - monitor.Top) <= 4,
+                1 => Math.Abs(other.Top - monitor.Bottom) <= 4,
+                _ => false,
+            };
+
+            if (dx != 0 && !adjacent)
+            {
+                continue;
+            }
+
+            if (dy != 0 && !verticallyAdjacent)
+            {
+                continue;
+            }
+
+            // The neighbour has to share a stretch of the edge where the body is crossing.
+            if (dx != 0 && Math.Min(body.Bottom, other.Bottom) - Math.Max(body.Top, other.Top) > 0)
+            {
+                return true;
+            }
+
+            if (dy != 0 && Math.Min(body.Right, other.Right) - Math.Max(body.Left, other.Left) > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int OnMonitor(IntPtr hMonitor, IntPtr hdc, IntPtr lprcMonitor, IntPtr data)
+    {
+        NativeMethods.MONITORINFO info = new() { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+        if (NativeMethods.GetMonitorInfo(hMonitor, ref info))
+        {
+            RectD rect = RectD.FromLtrb(
+                info.rcMonitor.Left, info.rcMonitor.Top, info.rcMonitor.Right, info.rcMonitor.Bottom);
+            if (rect.Width > 0 && rect.Height > 0)
+            {
+                MonitorList.Add(rect);
+            }
+        }
+
+        return 1;
+    }
 }
 
-/// <summary>A static top-level window that the moving window can bounce off.</summary>
-internal readonly record struct Obstacle(IntPtr Hwnd, RectD Rect);
+/// <summary>
+/// A static top-level window the moving window can bounce off. <see cref="Movable"/> says whether
+/// it is a plain application window that may itself be pushed (two-body mode); shell chrome,
+/// maximised windows, topmost windows and dialogs stay immovable no matter what.
+/// </summary>
+internal readonly record struct Obstacle(IntPtr Hwnd, RectD Rect, bool Movable);
 
 /// <summary>
-/// Cached snapshots of every other top-level window. Enumerating windows is expensive,
-/// so the snapshot is refreshed a few times per second instead of on every physics tick.
+/// Cached snapshots of every other top-level window. Enumerating windows is expensive, so the
+/// snapshot is refreshed a few times per second instead of on every physics tick.
 /// </summary>
 internal sealed class WindowCache
 {
-    private const double RefreshIntervalSeconds = 0.15;
+    /// <summary>Default refresh interval used while nothing is flying.</summary>
+    public const double IdleRefreshSeconds = 0.15;
+
+    /// <summary>Faster refresh while a window is flying: stale rectangles cause phantom hits.</summary>
+    public const double ActiveRefreshSeconds = 0.03;
+
+    // Shell chrome that must never be treated as an obstacle at all: it sits on top of the
+    // desktop, it cannot be moved and hitting it would bounce windows around the taskbar.
+    private static readonly string[] IgnoredClasses =
+    {
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Progman",
+        "WorkerW",
+        "NotifyIconOverflowWindow",
+        "TaskListThumbnailWnd",
+        "MultitaskingViewFrame",
+        "ForegroundStaging",
+        "Windows.UI.Core.CoreWindow",
+        "ApplicationManager_DesktopShellWindow",
+        "EdgeUiInputTopWndClass",
+        "EdgeUiInputWndClass",
+        "XamlExplorerHostIslandWindow",
+        "DesktopWindowXamlSource",
+    };
 
     private readonly List<Obstacle> _obstacles = new(64);
     private readonly List<Obstacle> _build = new(64);
     private readonly NativeMethods.EnumWindowsProc _callback;
+    private readonly IntPtr _classNameBuffer;
     private IReadOnlyCollection<IntPtr> _excluded = Array.Empty<IntPtr>();
     private double _lastRefresh = double.NegativeInfinity;
+    private double _interval = IdleRefreshSeconds;
 
     public WindowCache()
     {
         _callback = OnWindow;
+        _classNameBuffer = Marshal.AllocHGlobal(256 * sizeof(char));
     }
 
     public IReadOnlyList<Obstacle> Obstacles => _obstacles;
 
     public RectD Bounds { get; private set; } = RectD.FromLtrb(0, 0, 1920, 1080);
 
-    public void Refresh(double now, IReadOnlyCollection<IntPtr> excluded, bool force = false)
+    public void Refresh(double now, IReadOnlyCollection<IntPtr> excluded, bool force = false, double? intervalSeconds = null)
     {
-        if (!force && now - _lastRefresh < RefreshIntervalSeconds)
+        double interval = intervalSeconds ?? _interval;
+        if (!force && now - _lastRefresh < interval)
         {
             return;
         }
 
         _lastRefresh = now;
+        _interval = interval;
         _excluded = excluded;
         RectD bounds = ScreenMetrics.VirtualScreen();
         Bounds = bounds;
@@ -79,7 +241,7 @@ internal sealed class WindowCache
             return 1;
         }
 
-        _build.Add(new Obstacle(hwnd, r));
+        _build.Add(new Obstacle(hwnd, r, IsMovable(hwnd)));
         return 1;
     }
 
@@ -105,7 +267,8 @@ internal sealed class WindowCache
             return false;
         }
 
-        if ((NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_TOOLWINDOW) != 0)
+        long extendedStyle = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE);
+        if ((extendedStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0)
         {
             return false;
         }
@@ -114,6 +277,11 @@ internal sealed class WindowCache
         int cloaked;
         if (NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 &&
             cloaked != 0)
+        {
+            return false;
+        }
+
+        if (IsIgnoredClass(hwnd))
         {
             return false;
         }
@@ -132,5 +300,52 @@ internal sealed class WindowCache
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Only ordinary resizable application windows may be pushed by an impact. Maximised windows
+    /// (their rectangle is the whole monitor), topmost windows, owned dialogs and fixed-size
+    /// dialogs are immovable: moving them makes applications jump, resize or flash.
+    /// </summary>
+    private static bool IsMovable(IntPtr hwnd)
+    {
+        if (NativeMethods.IsZoomed(hwnd))
+        {
+            return false;
+        }
+
+        if ((NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_TOPMOST) != 0)
+        {
+            return false;
+        }
+
+        if (NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER) != IntPtr.Zero)
+        {
+            return false;
+        }
+
+        long style = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_STYLE);
+        return (style & NativeMethods.WS_CAPTION) == NativeMethods.WS_CAPTION &&
+               (style & NativeMethods.WS_THICKFRAME) != 0;
+    }
+
+    private bool IsIgnoredClass(IntPtr hwnd)
+    {
+        int length = NativeMethods.GetClassName(hwnd, _classNameBuffer, 256);
+        if (length <= 0)
+        {
+            return false;
+        }
+
+        string name = Marshal.PtrToStringUni(_classNameBuffer, length) ?? string.Empty;
+        foreach (string ignored in IgnoredClasses)
+        {
+            if (name == ignored)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

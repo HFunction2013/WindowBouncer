@@ -30,6 +30,13 @@ public sealed class Body
     public int AppliedY { get; set; } = int.MinValue;
 
     public bool Settled { get; set; }
+
+    /// <summary>
+    /// Windows this body was already overlapping when its flight started (for example a maximised
+    /// window covering the desktop). They are not obstacles until the body has left them
+    /// completely: a window cannot "hit" something it has been sitting on top of the whole time.
+    /// </summary>
+    public HashSet<IntPtr> Ignored { get; } = new(4);
 }
 
 /// <summary>Velocity observed at the moment the user released a dragged window.</summary>
