@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>WindowBouncer</AssemblyName>
+    <RootNamespace>WindowBouncer</RootNamespace>
+
+    <!-- Native AOT: no .NET runtime is required on the target machine.
+         The UI is plain Win32 (no WinForms / WPF), which is what keeps AOT viable. -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishAot>true</PublishAot>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('Assets\windowbouncer.ico')">Assets\windowbouncer.ico</ApplicationIcon>
+
+    <Version>1.0.0</Version>
+    <Product>WindowBouncer</Product>
+    <Description>Window inertia and elastic window-to-window collisions for Windows.</Description>
+  </PropertyGroup>
+
+</Project>
