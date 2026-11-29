@@ -19,7 +19,14 @@ internal sealed class SettingsWindow : NativeWindow
     private const int IdClose = 103;
 
     private const int ClientWidthDip = 560;
-    private const int ClientHeightDip = 500;
+
+    private const string HintText =
+        "Release a dragged window while the pointer still moves and it keeps gliding. " +
+        "Speed decays as exp(-k*t), so k = 2.5 loses about 92 % of the velocity per second.\n" +
+        "Screen edges and other windows act as obstacles: the velocity along the collision " +
+        "normal is resolved with restitution e, the tangential part is damped by the friction value.\n" +
+        "With e = 1 a two-body impact conserves mechanical energy; with e < 1 part of it is absorbed.\n" +
+        "Only ordinary resizable application windows can be pushed; maximised windows, dialogs and the shell stay solid.";
 
     private readonly BouncerEngine _engine;
     private readonly double _scale;
@@ -47,28 +54,6 @@ internal sealed class SettingsWindow : NativeWindow
         uint dpi = NativeMethods.GetDpiForSystem();
         _scale = dpi / 96.0;
 
-        _clientWidth = Scale(ClientWidthDip);
-        _clientHeight = Scale(ClientHeightDip);
-
-        uint style = NativeMethods.WS_OVERLAPPED | NativeMethods.WS_CAPTION | NativeMethods.WS_SYSMENU;
-        NativeMethods.RECT frame = new()
-        {
-            Left = 0,
-            Top = 0,
-            Right = _clientWidth,
-            Bottom = _clientHeight,
-        };
-        NativeMethods.AdjustWindowRectEx(ref frame, style, false, 0);
-
-        CreateWindow(
-            style,
-            0,
-            "WindowBouncer - physics settings",
-            frame.Right - frame.Left,
-            frame.Bottom - frame.Top);
-
-        CenterOnPrimaryScreen();
-
         _font = NativeMethods.CreateFont(
             FontHeight(10.5),
             0, 0, 0,
@@ -81,34 +66,60 @@ internal sealed class SettingsWindow : NativeWindow
             "Segoe UI");
 
         int margin = Scale(16);
-        _hint = Static(
-            "Release a dragged window while the pointer still moves and it keeps gliding. " +
-            "Speed decays as exp(-k*t), so k = 2.5 loses about 92 % of the velocity per second.\n" +
-            "Screen edges and other windows act as obstacles: the velocity along the collision " +
-            "normal is resolved with restitution e, the tangential part is damped by the friction value.\n" +
-            "With e = 1 the two-body model conserves mechanical energy; with e < 1 part of it is absorbed.\n" +
-            "Only ordinary resizable application windows can be pushed; maximised windows, dialogs and the shell stay solid.",
-            margin,
-            Scale(14),
-            _clientWidth - 2 * margin,
-            Scale(108));
+        int clientWidth = Scale(ClientWidthDip);
+        int hintWidth = clientWidth - 2 * margin;
+        int hintTop = Scale(14);
+        string hintText = HintText;
+
+        // The hint is measured with the real font, so no line can ever be clipped, whatever the
+        // DPI scale is. The dialog height follows from that measurement.
+        int hintHeight = MeasureTextHeight(hintText, _font, hintWidth);
 
         int labelX = margin;
         int controlX = Scale(300);
+        int labelWidth = controlX - labelX - Scale(8);
         int controlWidth = Scale(140);
-        int rowY = Scale(132);
-        int rowStep = Scale(32);
         int controlHeight = Scale(24);
+        int rowStep = Scale(32);
+        int rowsTop = hintTop + hintHeight + Scale(12);
+        int statusTop = rowsTop + rowStep * 9;
+        int buttonTop = statusTop + Scale(26) + Scale(12);
+        int clientHeight = buttonTop + Scale(30) + margin;
 
-        _editDrag = EditRow("Air drag k (1/s)", ref rowY, labelX, controlX, controlWidth, controlHeight, rowStep);
-        _editRestitution = EditRow("Restitution e (0..1)", ref rowY, labelX, controlX, controlWidth, controlHeight, rowStep);
-        _editFriction = EditRow("Tangential friction (0..1)", ref rowY, labelX, controlX, controlWidth, controlHeight, rowStep);
-        _editLaunchThreshold = EditRow("Launch speed threshold (px/s)", ref rowY, labelX, controlX, controlWidth, controlHeight, rowStep);
-        _editStopSpeed = EditRow("Rest speed (px/s)", ref rowY, labelX, controlX, controlWidth, controlHeight, rowStep);
-        _editMaxSpeed = EditRow("Speed cap (px/s)", ref rowY, labelX, controlX, controlWidth, controlHeight, rowStep);
-        _editMaxFlight = EditRow("Max flight time (s)", ref rowY, labelX, controlX, controlWidth, controlHeight, rowStep);
+        _clientWidth = clientWidth;
+        _clientHeight = clientHeight;
 
-        Static("Window collision model", labelX, rowY + Scale(4), Scale(260), Scale(20));
+        uint style = NativeMethods.WS_OVERLAPPED | NativeMethods.WS_CAPTION | NativeMethods.WS_SYSMENU;
+        NativeMethods.RECT frame = new()
+        {
+            Left = 0,
+            Top = 0,
+            Right = clientWidth,
+            Bottom = clientHeight,
+        };
+        NativeMethods.AdjustWindowRectEx(ref frame, style, false, 0);
+
+        CreateWindow(
+            style,
+            0,
+            "WindowBouncer - physics settings",
+            frame.Right - frame.Left,
+            frame.Bottom - frame.Top);
+
+        CenterOnPrimaryScreen();
+
+        _hint = Static(hintText, margin, hintTop, hintWidth, hintHeight);
+
+        int rowY = rowsTop;
+        _editDrag = EditRow("Air drag k (1/s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editRestitution = EditRow("Restitution e (0..1)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editFriction = EditRow("Tangential friction (0..1)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editLaunchThreshold = EditRow("Launch speed threshold (px/s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editStopSpeed = EditRow("Rest speed (px/s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editMaxSpeed = EditRow("Speed cap (px/s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+        _editMaxFlight = EditRow("Max flight time (s)", ref rowY, labelX, labelWidth, controlX, controlWidth, controlHeight, rowStep);
+
+        Static("Window collision model", labelX, rowY + Scale(4), labelWidth, Scale(20));
         _comboMode = NativeMethods.CreateWindowEx(
             0,
             "COMBOBOX",
@@ -117,7 +128,7 @@ internal sealed class SettingsWindow : NativeWindow
             NativeMethods.WS_VSCROLL | (uint)NativeMethods.CBS_DROPDOWNLIST,
             controlX,
             rowY,
-            controlWidth + Scale(20),
+            Scale(232),
             controlHeight * 6,
             Handle,
             IntPtr.Zero,
@@ -136,7 +147,7 @@ internal sealed class SettingsWindow : NativeWindow
             (uint)NativeMethods.BS_AUTOCHECKBOX,
             labelX,
             rowY,
-            Scale(260),
+            labelWidth,
             Scale(22),
             Handle,
             IntPtr.Zero,
@@ -145,9 +156,9 @@ internal sealed class SettingsWindow : NativeWindow
         NativeMethods.SendMessage(_checkEnabled, NativeMethods.WM_SETFONT, _font, (IntPtr)1);
         rowY += rowStep;
 
-        _status = Static(string.Empty, labelX, rowY, _clientWidth - 2 * margin, Scale(22));
+        _status = Static(string.Empty, labelX, statusTop, _clientWidth - 2 * margin, Scale(22));
 
-        int buttonY = _clientHeight - Scale(48);
+        int buttonY = buttonTop;
         Button("Close", IdClose, _clientWidth - Scale(16) - Scale(90), buttonY, Scale(90), Scale(30));
         Button("Restore saved", IdRestore, _clientWidth - Scale(16) - Scale(90) - Scale(8) - Scale(110), buttonY, Scale(110), Scale(30));
         Button("Reset defaults", IdDefaults, _clientWidth - Scale(16) - Scale(90) - Scale(8) - Scale(110) - Scale(8) - Scale(110), buttonY, Scale(110), Scale(30));
@@ -358,12 +369,13 @@ internal sealed class SettingsWindow : NativeWindow
         string label,
         ref int rowY,
         int labelX,
+        int labelWidth,
         int controlX,
         int controlWidth,
         int controlHeight,
         int rowStep)
     {
-        Static(label, labelX, rowY + Scale(4), Scale(270), Scale(20));
+        Static(label, labelX, rowY + Scale(4), labelWidth, Scale(20));
         IntPtr edit = NativeMethods.CreateWindowEx(
             NativeMethods.WS_EX_CLIENTEDGE,
             "EDIT",
@@ -419,6 +431,23 @@ internal sealed class SettingsWindow : NativeWindow
             IntPtr.Zero,
             IntPtr.Zero);
         NativeMethods.SendMessage(button, NativeMethods.WM_SETFONT, _font, (IntPtr)1);
+    }
+
+    /// <summary>Height the given text needs at the current font, wrapped at <paramref name="width"/>.</summary>
+    private static int MeasureTextHeight(string text, IntPtr font, int width)
+    {
+        IntPtr dc = NativeMethods.GetDC(IntPtr.Zero);
+        IntPtr previous = NativeMethods.SelectObject(dc, font);
+        NativeMethods.RECT rect = new() { Left = 0, Top = 0, Right = Math.Max(1, width), Bottom = 0 };
+        NativeMethods.DrawText(
+            dc,
+            text,
+            -1,
+            ref rect,
+            NativeMethods.DT_CALCRECT | NativeMethods.DT_WORDBREAK);
+        NativeMethods.SelectObject(dc, previous);
+        NativeMethods.ReleaseDC(IntPtr.Zero, dc);
+        return Math.Max(0, rect.Bottom - rect.Top) + 4;
     }
 
     private int Scale(int dip) => (int)Math.Round(dip * _scale);

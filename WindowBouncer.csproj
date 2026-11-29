@@ -22,7 +22,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon Condition="Exists('Assets\windowbouncer.ico')">Assets\windowbouncer.ico</ApplicationIcon>
 
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <Product>WindowBouncer</Product>
     <Description>Window inertia and elastic window-to-window collisions for Windows.</Description>
   </PropertyGroup>
