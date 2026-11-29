@@ -1,0 +1,30 @@
+name: release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish (Native AOT)
+        run: ./build.ps1
+
+      - name: Package
+        run: Compress-Archive -Path artifacts/WindowBouncer.exe -DestinationPath WindowBouncer-win-x64.zip
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: WindowBouncer-win-x64.zip
+          generate_release_notes: true
