@@ -15,8 +15,8 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
 - **Window-to-window collisions.** Impact is resolved along the axis of least penetration and the
   normal velocity component is solved as a 1D impact with restitution `e`.
 - **Two collision models.**
-  - *Solid obstacle* (default) — the hit window behaves like an infinite mass and never moves.
-  - *Movable obstacle* — the hit window is pushed too; mass is proportional to window area.
+  - *Movable obstacle* (default) — the hit window is pushed too; mass is proportional to window area.
+  - *Solid obstacle* — the hit window behaves like an infinite mass and never moves.
     With `e = 1` the impact conserves both momentum and mechanical energy, with `e < 1`
     the missing energy is absorbed. Only ordinary resizable application windows take part:
     maximised windows, topmost windows, dialogs and shell chrome always stay solid.
@@ -63,7 +63,7 @@ been sitting on top of all along. That rule is what keeps a launch from turning 
 | Rest speed (px/s) | 25 | Below this speed the window is considered at rest. |
 | Speed cap (px/s) | 8000 | Upper bound for the release velocity. |
 | Max flight time (s) | 15 | Positioning stops after this long even if the window still moves. |
-| Collision model | Solid obstacle | `Solid obstacle` (nothing else moves) or `Movable obstacle` (two-body impact). |
+| Collision model | Movable obstacle | `Movable obstacle` (two-body impact, the hit window is pushed too) or `Solid obstacle` (nothing else moves). |
 
 ## Usage
 

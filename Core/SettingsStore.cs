@@ -35,9 +35,9 @@ public static class SettingsStore
 
             string json = File.ReadAllText(FilePath);
             BouncerSettings? loaded = JsonSerializer.Deserialize(json, SettingsJsonContext.Default.BouncerSettings);
-            if (loaded is null || loaded.Version < 2)
+            if (loaded is null || loaded.Version < 3)
             {
-                // Older files describe a collision model that turned out to be unusable; start over.
+                // Written by an older build with different defaults; start over.
                 return new BouncerSettings();
             }
 

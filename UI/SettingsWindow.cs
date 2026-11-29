@@ -33,8 +33,8 @@ internal sealed class SettingsWindow : NativeWindow
 
     private static readonly string[] ModeLabels =
     {
-        "Solid obstacle (immovable)",
         "Movable obstacle (two-body, mass = area)",
+        "Solid obstacle (immovable)",
     };
 
     private const string HintText =
@@ -229,7 +229,11 @@ internal sealed class SettingsWindow : NativeWindow
         SetNumber(_editMaxSpeed, settings.MaxSpeed, 0);
         SetNumber(_editMaxFlight, settings.MaxFlightSeconds, 1);
 
-        NativeMethods.SendMessage(_comboMode, NativeMethods.CB_SETCURSEL, (IntPtr)(int)settings.Mode, IntPtr.Zero);
+        NativeMethods.SendMessage(
+            _comboMode,
+            NativeMethods.CB_SETCURSEL,
+            (IntPtr)(settings.Mode == CollisionMode.Immovable ? 1 : 0),
+            IntPtr.Zero);
         NativeMethods.SendMessage(
             _checkEnabled,
             NativeMethods.BM_SETCHECK,
@@ -364,8 +368,8 @@ internal sealed class SettingsWindow : NativeWindow
         long index = (long)NativeMethods.SendMessage(_comboMode, NativeMethods.CB_GETCURSEL, IntPtr.Zero, IntPtr.Zero);
         return index switch
         {
-            0 => CollisionMode.Immovable,
-            1 => CollisionMode.TwoBody,
+            0 => CollisionMode.TwoBody,
+            1 => CollisionMode.Immovable,
             _ => fallback,
         };
     }

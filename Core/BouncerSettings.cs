@@ -45,13 +45,13 @@ public sealed class BouncerSettings
     public double MaxFlightSeconds { get; set; } = 15.0;
 
     /// <summary>Collision model used for window-to-window impacts.</summary>
-    public CollisionMode Mode { get; set; } = CollisionMode.Immovable;
+    public CollisionMode Mode { get; set; } = CollisionMode.TwoBody;
 
     /// <summary>
     /// Settings format version. Files written by older builds are discarded instead of honoured,
-    /// because the collision model changed enough to make the old defaults unsafe.
+    /// because the defaults changed and stale values would silently keep the old behaviour.
     /// </summary>
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
 
     public BouncerSettings Clone() => (BouncerSettings)MemberwiseClone();
 
@@ -67,7 +67,7 @@ public sealed class BouncerSettings
         copy.MaxSpeed = Math.Clamp(MaxSpeed, 100, 30000);
         copy.MaxFlightSeconds = Math.Clamp(MaxFlightSeconds, 0.5, 60);
         copy.Mode = (CollisionMode)Math.Clamp((int)Mode, 0, 1);
-        copy.Version = 2;
+        copy.Version = 3;
         return copy;
     }
 }
