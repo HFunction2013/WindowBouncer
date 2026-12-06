@@ -37,13 +37,15 @@ internal sealed class SettingsWindow : NativeWindow
         "Solid obstacle (immovable)",
     };
 
-    private const string HintText =
+    private static string HintText =>
         "Release a dragged window while the pointer still moves and it keeps gliding. " +
         "Speed decays as exp(-k*t), so k = 2.5 loses about 92 % of the velocity per second.\n" +
         "Screen edges and other windows act as obstacles: the velocity along the collision " +
         "normal is resolved with restitution e, the tangential part is damped by the friction value.\n" +
         "With e = 1 a two-body impact conserves mechanical energy; with e < 1 part of it is absorbed.\n" +
-        "Only ordinary resizable application windows can be pushed; maximised windows, dialogs and the shell stay solid.";
+        "Only ordinary resizable application windows can be pushed; maximised windows, dialogs and the shell stay solid.\n" +
+        "Settings file: " + SettingsStore.FilePath +
+        (SettingsStore.IsPortable ? " (portable, next to the executable)" : string.Empty);
 
     private readonly BouncerEngine _engine;
     private readonly double _scale;
@@ -137,7 +139,7 @@ internal sealed class SettingsWindow : NativeWindow
         CreateWindow(
             style,
             0,
-            "WindowBouncer - physics settings",
+            SettingsStore.IsPortable ? "WindowBouncer - physics settings (portable)" : "WindowBouncer - physics settings",
             frame.Right - frame.Left,
             frame.Bottom - frame.Top);
 
@@ -308,8 +310,8 @@ internal sealed class SettingsWindow : NativeWindow
         NativeMethods.SetWindowText(
             _status,
             saved
-                ? "Saved to " + SettingsStore.FilePath
-                : "Applied, but writing the settings file failed.");
+                ? "Saved to " + SettingsStore.FilePath + (SettingsStore.IsPortable ? " (portable)" : string.Empty)
+                : "Applied, but writing " + SettingsStore.FilePath + " failed.");
     }
 
     private void ResetDefaults()

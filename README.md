@@ -22,7 +22,8 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
     maximised windows, topmost windows, dialogs and shell chrome always stay solid.
 - **Monitor walls.** Each monitor's own edges reflect the window with the same `e`, so a window
   never slides into the dead area of an uneven multi-monitor layout and disappears.
-- **Live settings** through the tray menu, persisted to `%APPDATA%\WindowBouncer\settings.json`.
+- **Live settings** through the tray menu, persisted to `%APPDATA%\WindowBouncer\settings.json` — or to
+  `settings.json` next to the executable when that file exists (see *Portable mode*).
 - **No hooks, no injected DLLs.** The drag is detected by observing the cursor and window
   rectangles, and windows are moved with `SetWindowPos`. Nothing is patched inside other processes.
 
@@ -77,6 +78,19 @@ Start with `--settings` to open the dialog immediately:
 ```
 WindowBouncer.exe --settings
 ```
+
+## Portable mode
+
+The tool is a single executable, so it can be carried on a stick or in a folder with its
+configuration. Drop a `settings.json` next to `WindowBouncer.exe` and that file wins over the user
+profile: it is read at startup and written by **Apply**.
+
+- A file next to the exe exists → portable mode, `%APPDATA%` is never touched.
+- No such file → `%APPDATA%\WindowBouncer\settings.json`, shared by every copy of the exe.
+- The choice is made once per process, so a running instance never switches files underneath you.
+- The title bar shows `(portable)`, and the dialog prints the path it uses.
+- An empty `settings.json` is enough to switch a folder into portable mode: it loads the defaults and
+  is rewritten in the current format on the first **Apply**.
 
 Notes and limitations:
 
