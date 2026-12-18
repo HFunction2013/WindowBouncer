@@ -32,6 +32,13 @@ public sealed class Body
     public bool Settled { get; set; }
 
     /// <summary>
+    /// True when the body touched a screen edge or another window during the current step.
+    /// Gravity only lets a slow window settle while it is supported like this; otherwise a window
+    /// hanging at the apex of a throw would freeze in mid-air.
+    /// </summary>
+    public bool InContact { get; set; }
+
+    /// <summary>
     /// Windows this body was already overlapping when its flight started (for example a maximised
     /// window covering the desktop). They are not obstacles until the body has left them
     /// completely: a window cannot "hit" something it has been sitting on top of the whole time.

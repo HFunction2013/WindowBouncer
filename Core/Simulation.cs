@@ -5,7 +5,12 @@ namespace WindowBouncer.Core;
 /// <summary>
 /// The physics world: a small set of kinetic windows plus the static windows they can hit.
 /// <para>
-/// Motion model: <c>dv/dt = -k * v</c> (air drag), integrated exactly as <c>v *= exp(-k * dt)</c>.
+/// Motion model: <c>dv/dt = a - k * v</c>, where <c>a</c> is the gravity pull along
+/// <see cref="BouncerSettings.GravityDirectionDegrees"/> and <c>k</c> the air drag. The equation is
+/// integrated exactly each substep, so neither the decay nor the gravity fall depends on the tick
+/// rate. <c>k = infinity</c> extinguishes every velocity immediately.
+/// </para>
+/// <para>
 /// Collision model: axis-aligned penetration is resolved along the axis of least penetration;
 /// the normal velocity component is solved as a one dimensional impact with coefficient of
 /// restitution <c>e</c>. For two movable bodies this is
@@ -16,7 +21,8 @@ namespace WindowBouncer.Core;
 /// <para>
 /// Two rules keep the world stable: a body never collides with a window it was already overlapping
 /// when its flight started (otherwise a maximised window behind it would throw it off screen), and
-/// the screen edges are resolved last so a window can never be pushed outside the desktop.
+/// the screen edges are resolved last so a window can never be pushed outside the desktop. With
+/// <see cref="BouncerSettings.ScreenPortal"/> the desktop edges wrap around instead of reflecting.
 /// </para>
 /// </summary>
 public sealed class Simulation
@@ -129,8 +135,7 @@ public sealed class Simulation
         for (int i = _bodies.Count - 1; i >= 0; i--)
         {
             Body body = _bodies[i];
-            if (body.Settled || body.Velocity.Length < settings.StopSpeed ||
-                body.FlightSeconds > settings.MaxFlightSeconds)
+            if (HasSettled(body, settings))
             {
                 body.Velocity = Vec2.Zero;
                 body.Settled = true;
@@ -141,24 +146,24 @@ public sealed class Simulation
     }
 
     /// <summary>Pushes the integrated positions to the window manager (one move per changed window).</summary>
-    public void Apply()
+    public void Apply(BouncerSettings settings)
     {
         RectD bounds = _cache.Bounds;
 
         foreach (Body body in _bodies)
         {
-            ApplyPosition(body, bounds);
+            ApplyPosition(body, bounds, settings.ScreenPortal);
         }
 
         foreach (Body body in _finished)
         {
-            ApplyPosition(body, bounds);
+            ApplyPosition(body, bounds, settings.ScreenPortal);
         }
 
         _finished.Clear();
     }
 
-    private static void ApplyPosition(Body body, RectD bounds)
+    private static void ApplyPosition(Body body, RectD bounds, bool portal)
     {
         if (!NativeMethods.IsWindow(body.Hwnd))
         {
@@ -168,13 +173,23 @@ public sealed class Simulation
         int x = (int)Math.Round(body.Rect.Left);
         int y = (int)Math.Round(body.Rect.Top);
 
-        // Hard guarantee: a window is never parked outside the virtual desktop.
-        int minX = (int)bounds.Left;
-        int minY = (int)bounds.Top;
-        int maxX = Math.Max(minX, (int)(bounds.Right - body.Rect.Width));
-        int maxY = Math.Max(minY, (int)(bounds.Bottom - body.Rect.Height));
-        x = Math.Clamp(x, minX, maxX);
-        y = Math.Clamp(y, minY, maxY);
+        // Hard guarantee: in wall mode a window is never parked outside the virtual desktop.
+        // ScreenPortal needs positions beyond the edges (the window is on its way through the
+        // seam), so it skips the clamp unless the window is wider or taller than the whole
+        // desktop and therefore cannot wrap along that axis.
+        if (!portal || body.Rect.Width > bounds.Width)
+        {
+            int minX = (int)bounds.Left;
+            int maxX = Math.Max(minX, (int)(bounds.Right - body.Rect.Width));
+            x = Math.Clamp(x, minX, maxX);
+        }
+
+        if (!portal || body.Rect.Height > bounds.Height)
+        {
+            int minY = (int)bounds.Top;
+            int maxY = Math.Max(minY, (int)(bounds.Bottom - body.Rect.Height));
+            y = Math.Clamp(y, minY, maxY);
+        }
 
         if (x == body.AppliedX && y == body.AppliedY)
         {
@@ -201,29 +216,120 @@ public sealed class Simulation
     private void StepBody(Body body, RectD bounds, BouncerSettings settings, double dt)
     {
         body.FlightSeconds += dt;
+        body.InContact = false;
         body.Velocity = body.Velocity.ClampedTo(settings.MaxSpeed);
 
         double drag = Math.Max(0, settings.AirDragPerSecond);
-        body.Velocity *= Math.Exp(-drag * dt);
+        if (double.IsPositiveInfinity(drag))
+        {
+            // Infinite drag extinguishes every velocity at once, gravity's pull included.
+            body.Velocity = Vec2.Zero;
+            return;
+        }
 
-        // Sub-stepping keeps fast windows from tunnelling through thin windows.
-        double travel = body.Velocity.Length * dt;
+        Vec2 accel = GravityAcceleration(settings);
+
+        // Sub-stepping keeps fast windows from tunnelling through thin ones. Gravity adds to the
+        // distance a window can cover in this frame, so it counts towards the estimate.
+        double travel = (body.Velocity.Length + accel.Length * dt) * dt;
         int substeps = travel > 4.0 ? Math.Min(12, (int)Math.Ceiling(travel / 4.0)) : 1;
         double h = dt / substeps;
 
         for (int step = 0; step < substeps; step++)
         {
-            body.Rect = body.Rect.Offset(body.Velocity.X * h, body.Velocity.Y * h);
-            body.Velocity *= Math.Exp(-drag * h);
+            Integrate(body, accel, drag, h, settings.MaxSpeed);
 
-            // Obstacles first, desktop edges last: the edges have the final say about the position.
+            // Obstacles first, edges last: the edges have the final say about the position.
             ResolveObstacles(body, settings);
             ResolveWalls(body, bounds, settings);
         }
     }
 
+    /// <summary>Gravity pull in screen coordinates (the Y axis points down).</summary>
+    private static Vec2 GravityAcceleration(BouncerSettings settings)
+    {
+        double g = settings.Gravity;
+        if (g <= 0 || double.IsNaN(g))
+        {
+            return Vec2.Zero;
+        }
+
+        double radians = settings.GravityDirectionDegrees * (Math.PI / 180.0);
+        return new Vec2(Math.Cos(radians) * g, -Math.Sin(radians) * g);
+    }
+
+    /// <summary>
+    /// Advances one substep of <c>dv/dt = a - k*v</c> exactly. With <c>k = 0</c> the constant
+    /// acceleration closed form is used; otherwise the damped solution is used. Tiny <c>k*h</c>
+    /// switches to a Taylor expansion so that <c>1 - exp(-k*h)</c> does not cancel to zero.
+    /// </summary>
+    private static void Integrate(Body body, Vec2 accel, double drag, double h, double maxSpeed)
+    {
+        if (drag <= 0.0)
+        {
+            body.Rect = body.Rect.Offset(
+                body.Velocity.X * h + accel.X * 0.5 * h * h,
+                body.Velocity.Y * h + accel.Y * 0.5 * h * h);
+            body.Velocity = (body.Velocity + accel * h).ClampedTo(maxSpeed);
+            return;
+        }
+
+        double x = drag * h;
+        double decay;
+        double aFactor; // (1 - exp(-k*h)) / k
+        double bFactor; // (h - (1 - exp(-k*h)) / k) / k
+        if (x < 1e-6)
+        {
+            decay = 1.0 - x + 0.5 * x * x - x * x * x / 6.0;
+            aFactor = h * (1.0 - 0.5 * x + x * x / 6.0);
+            bFactor = h * h * (0.5 - x / 6.0);
+        }
+        else
+        {
+            decay = Math.Exp(-x);
+            double oneMinusDecay = 1.0 - decay;
+            aFactor = oneMinusDecay / drag;
+            bFactor = (h - aFactor) / drag;
+        }
+
+        body.Rect = body.Rect.Offset(
+            body.Velocity.X * aFactor + accel.X * bFactor,
+            body.Velocity.Y * aFactor + accel.Y * bFactor);
+        body.Velocity = (body.Velocity * decay + accel * aFactor).ClampedTo(maxSpeed);
+    }
+
+    private static bool HasSettled(Body body, BouncerSettings settings)
+    {
+        if (body.Settled || body.FlightSeconds > settings.MaxFlightSeconds)
+        {
+            return true;
+        }
+
+        if (double.IsPositiveInfinity(settings.StopSpeed))
+        {
+            // Rest speed = infinity: every speed counts as at rest, so the window stops at once.
+            return true;
+        }
+
+        if (body.Velocity.Length >= settings.StopSpeed)
+        {
+            return false;
+        }
+
+        // With gravity the speed passes through zero at the apex of a throw. A slow window is only
+        // at rest when it is supported by a wall or another window; infinite drag stops at once.
+        bool gravityActive = settings.Gravity > 0 && !double.IsPositiveInfinity(settings.AirDragPerSecond);
+        return !gravityActive || body.InContact;
+    }
+
     private static void ResolveWalls(Body body, RectD bounds, BouncerSettings settings)
     {
+        if (settings.ScreenPortal)
+        {
+            WrapAroundDesktop(body, bounds);
+            return;
+        }
+
         double e = Math.Clamp(settings.Restitution, 0, 1);
         RectD monitor = ScreenMetrics.MonitorFor(body.Rect, bounds);
 
@@ -233,6 +339,7 @@ public sealed class Simulation
                 !ScreenMetrics.HasNeighbour(monitor, -1, 0, body.Rect))
             {
                 body.Rect = body.Rect.Offset(monitor.Left - body.Rect.Left, 0);
+                body.InContact = true;
                 if (body.Velocity.X < 0)
                 {
                     body.Velocity = new Vec2(-body.Velocity.X * e, body.Velocity.Y);
@@ -242,6 +349,7 @@ public sealed class Simulation
                      !ScreenMetrics.HasNeighbour(monitor, 1, 0, body.Rect))
             {
                 body.Rect = body.Rect.Offset(monitor.Right - body.Rect.Right, 0);
+                body.InContact = true;
                 if (body.Velocity.X > 0)
                 {
                     body.Velocity = new Vec2(-body.Velocity.X * e, body.Velocity.Y);
@@ -255,6 +363,7 @@ public sealed class Simulation
                 !ScreenMetrics.HasNeighbour(monitor, 0, -1, body.Rect))
             {
                 body.Rect = body.Rect.Offset(0, monitor.Top - body.Rect.Top);
+                body.InContact = true;
                 if (body.Velocity.Y < 0)
                 {
                     body.Velocity = new Vec2(body.Velocity.X, -body.Velocity.Y * e);
@@ -264,6 +373,7 @@ public sealed class Simulation
                      !ScreenMetrics.HasNeighbour(monitor, 0, 1, body.Rect))
             {
                 body.Rect = body.Rect.Offset(0, monitor.Bottom - body.Rect.Bottom);
+                body.InContact = true;
                 if (body.Velocity.Y > 0)
                 {
                     body.Velocity = new Vec2(body.Velocity.X, -body.Velocity.Y * e);
@@ -272,7 +382,52 @@ public sealed class Simulation
         }
 
         // Last resort: even in exotic monitor layouts the window never leaves the desktop box.
-        body.Rect = ClampInto(body.Rect, bounds);
+        RectD clamped = ClampInto(body.Rect, bounds);
+        if (Math.Abs(clamped.Left - body.Rect.Left) > 1e-9 || Math.Abs(clamped.Top - body.Rect.Top) > 1e-9)
+        {
+            body.InContact = true;
+            body.Rect = clamped;
+        }
+    }
+
+    /// <summary>
+    /// ScreenPortal: the virtual desktop behaves like a torus. Once a window has completely left
+    /// one edge it re-enters from the opposite edge with its velocity unchanged: no bounce, no
+    /// energy loss. The window is allowed to straddle the seam on its way in and out.
+    /// </summary>
+    private static void WrapAroundDesktop(Body body, RectD bounds)
+    {
+        double dx = 0;
+        double dy = 0;
+
+        if (body.Rect.Width <= bounds.Width)
+        {
+            if (body.Rect.Left >= bounds.Right)
+            {
+                dx = -(bounds.Width + body.Rect.Width);
+            }
+            else if (body.Rect.Right <= bounds.Left)
+            {
+                dx = bounds.Width + body.Rect.Width;
+            }
+        }
+
+        if (body.Rect.Height <= bounds.Height)
+        {
+            if (body.Rect.Top >= bounds.Bottom)
+            {
+                dy = -(bounds.Height + body.Rect.Height);
+            }
+            else if (body.Rect.Bottom <= bounds.Top)
+            {
+                dy = bounds.Height + body.Rect.Height;
+            }
+        }
+
+        if (dx != 0 || dy != 0)
+        {
+            body.Rect = body.Rect.Offset(dx, dy);
+        }
     }
 
     private static RectD ClampInto(RectD rect, RectD bounds)
@@ -414,6 +569,13 @@ public sealed class Simulation
         {
             normal = penTop <= penBottom ? new Vec2(0, -1) : new Vec2(0, 1);
             penetration = penY;
+        }
+
+        // The windows touched: gravity can let a slow body settle on this support.
+        body.InContact = true;
+        if (other is not null)
+        {
+            other.InContact = true;
         }
 
         // Positional correction along the impact normal.

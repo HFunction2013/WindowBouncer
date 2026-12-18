@@ -10,8 +10,10 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
 
 - **Release-and-glide inertia.** The release velocity is measured from the window's own motion,
   so it works for any window — including apps with custom drag behaviour or custom title bars.
-- **Air drag coefficient `k`.** Velocity decays as `v(t) = v0 * exp(-k * t)`, integrated exactly
-  each step, so the deceleration does not depend on the tick rate.
+- **Air drag coefficient `k` and gravity `g`.** Velocity decays as `v(t) = v0 * exp(-k * t)`,
+  integrated exactly each step, so the deceleration does not depend on the tick rate. Gravity
+  (`g`, default `980 px/s²`) pulls along an adjustable direction (default `270°`, i.e. down);
+  `g = 0` turns it off.
 - **Window-to-window collisions.** Impact is resolved along the axis of least penetration and the
   normal velocity component is solved as a 1D impact with restitution `e`.
 - **Two collision models.**
@@ -22,6 +24,13 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
     maximised windows, topmost windows, dialogs and shell chrome always stay solid.
 - **Monitor walls.** Each monitor's own edges reflect the window with the same `e`, so a window
   never slides into the dead area of an uneven multi-monitor layout and disappears.
+- **ScreenPortal.** Optional mode (off by default) where the virtual desktop behaves like a torus:
+  a window that flies off one edge comes back in through the opposite edge with its velocity
+  unchanged, instead of bouncing off the edge.
+- **`Fun` preset.** One click fills the physics fields with the lossless values (`g = 0`, `k = 0`,
+  `e = 1`, friction `0`, launch threshold `10`, rest speed `2`, speed cap and flight time `inf`,
+  movable collision model); press **Apply** to use and save them.
+- **`inf` input.** Every numeric field accepts `inf` / `infinity` / `∞`; see the settings table.
 - **Live settings** through the tray menu, persisted to `%APPDATA%\WindowBouncer\settings.json` — or to
   `settings.json` next to the executable when that file exists (see *Portable mode*).
 - **No hooks, no injected DLLs.** The drag is detected by observing the cursor and window
@@ -29,8 +38,22 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
 
 ## Physics model
 
-Position is integrated as `x += v * dt`, velocity as `v *= exp(-k * dt)` (air drag).
-Fast frames are split into sub-steps so a window cannot tunnel through a thin one.
+Motion follows `dv/dt = a - k * v`, where `a` is the gravity acceleration vector and `k` the air
+drag. Each sub-step integrates this equation exactly:
+
+```
+v(t) = v0 * exp(-k*t) + (a / k) * (1 - exp(-k*t))
+s(t) = v0 * (1 - exp(-k*t)) / k + (a / k) * (t - (1 - exp(-k*t)) / k)
+```
+
+(`k = 0` falls back to `s = v0*t + a*t²/2`, `v = v0 + a*t`; `k = inf` sets the velocity to zero at
+once.) Fast frames are split into sub-steps so a window cannot tunnel through a thin one.
+
+Gravity direction is an angle in degrees: `0° = right`, `90° = up`, `180° = left`, `270° = down`
+(counter-clockwise in the usual math convention; screen Y points down, so the Y component is
+negated). With gravity enabled, a window whose speed drops below the rest speed only settles when it
+is supported by a wall or another window, so a throw that slows down at the top of its arc keeps
+falling instead of freezing in mid-air.
 
 For a collision, with `n` the outward normal at the contact:
 
@@ -52,19 +75,32 @@ Windows the dragged window already overlapped when the flight started (a large w
 example) are not obstacles until it has left them completely: a window cannot hit something it has
 been sitting on top of all along. That rule is what keeps a launch from turning into a wild bounce.
 
+With **ScreenPortal** enabled the desktop edges no longer reflect: once a window has completely left
+the virtual desktop (the bounding box of all monitors) through one edge it is translated to the
+opposite edge and keeps its velocity, so it flies out of one side and back in from the other. While
+it straddles the seam the window is allowed to sit partly outside the desktop box.
+
 ## Settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | Effect enabled | on | Global switch for the whole effect. |
-| Air drag `k` (1/s) | 2.5 | Exponential decay rate. 2.5 ≈ 92 % of the speed lost per second; the glide length is roughly `v0 / k`. |
-| Restitution `e` | 0.85 | Bounce strength for window/window and window/screen impacts (0 = no bounce). |
-| Tangential friction | 0.0 | 0 = frictionless slide along the contact, 1 = tangential velocity fully lost. |
-| Launch speed threshold (px/s) | 140 | Release slower than this and the window just stops where it is. |
-| Rest speed (px/s) | 25 | Below this speed the window is considered at rest. |
-| Speed cap (px/s) | 8000 | Upper bound for the release velocity. |
-| Max flight time (s) | 15 | Positioning stops after this long even if the window still moves. |
+| Air drag `k` (1/s) | 2.5 | Exponential decay rate. 2.5 ≈ 92 % of the speed lost per second; the glide length is roughly `v0 / k`. `inf` stops a window immediately. |
+| Restitution `e` | 0.85 | Bounce strength for window/window and window/screen impacts (0 = no bounce). `inf` acts as `1`. |
+| Tangential friction | 0.0 | 0 = frictionless slide along the contact, 1 = tangential velocity fully lost. `inf` acts as `1`. |
+| Gravity `g` (px/s²) | 980 | Constant gravity acceleration; `0` disables gravity. `inf` is clamped to the maximum supported value (`1 000 000`). |
+| Gravity direction (deg) | 270 | Pull direction: `0` = right, `90` = up, `180` = left, `270` = down. |
+| Launch speed threshold (px/s) | 140 | Release slower than this and the window just stops where it is. `inf` = never launch. |
+| Rest speed (px/s) | 25 | Below this speed the window is considered at rest (with gravity, only while supported). `inf` stops at once. |
+| Speed cap (px/s) | 8000 | Upper bound for the velocity. `inf` = no cap. |
+| Max flight time (s) | 15 | Positioning stops after this long even if the window still moves. `inf` = forever. |
 | Collision model | Movable obstacle | `Movable obstacle` (two-body impact, the hit window is pushed too) or `Solid obstacle` (nothing else moves). |
+| ScreenPortal | off | Wrap around the virtual desktop edges (out one side, in the opposite side) instead of bouncing. |
+
+All numeric fields accept `inf` (also `infinity`, `+inf`, `∞`, any case). The **Fun** button fills
+the fields with the minimum-energy-loss preset (`g = 0`, `k = 0`, `e = 1`, friction `0`, launch
+threshold `10`, rest speed `2`, speed cap `inf`, max flight `inf`, movable collision model); it
+only fills the form, **Apply** still saves and activates it.
 
 ## Usage
 
@@ -97,7 +133,8 @@ Notes and limitations:
 - Maximised, minimised, DWM-cloaked windows, `WS_EX_TOOLWINDOW` palettes and shell chrome
   (taskbar, desktop, notification overflow) are ignored entirely.
 - A window can never be parked outside the desktop: the desktop box clamp is applied after every
-  collision, and a hung or pinned window is never moved at all.
+  collision, and a hung or pinned window is never moved at all. The only exception is `ScreenPortal`,
+  where a window may straddle the seam while it leaves one edge and enters the other.
 - Only the position of a window is animated; size, z-order and focus are never changed.
 - Windows are repositioned with `SWP_ASYNCWINDOWPOS`, so a hung target application cannot block
   the simulation thread.
