@@ -81,7 +81,7 @@ public sealed class BouncerEngine : IDisposable
                 }
 
                 _simulation.Step(dt, settings, now);
-                _simulation.Apply();
+                _simulation.Apply(settings);
 
                 Thread.Sleep(TickMilliseconds);
             }
