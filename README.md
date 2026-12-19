@@ -14,8 +14,15 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
   integrated exactly each step, so the deceleration does not depend on the tick rate. Gravity
   (`g`, default `980 px/s²`) pulls along an adjustable direction (default `270°`, i.e. down);
   `g = 0` turns it off.
+- **Every ordinary window is simulated.** All visible resizable application windows are persistent
+  physics bodies, not only the one just dragged: with gravity enabled they all fall, collide and
+  stack, and a window resting on another falls again as soon as its support moves away. While the
+  user holds a window with the left mouse button it is taken out of the simulation and rejoins on
+  release (with the release velocity when it is fast enough).
 - **Window-to-window collisions.** Impact is resolved along the axis of least penetration and the
-  normal velocity component is solved as a 1D impact with restitution `e`.
+  normal velocity component is solved as a 1D impact with restitution `e`. Two windows collide when
+  their rectangles did not intersect before the move and do now; windows that already overlapped
+  pass through each other until they have separated, then collide normally.
 - **Two collision models.**
   - *Movable obstacle* (default) — the hit window is pushed too; mass is proportional to window area.
   - *Solid obstacle* — the hit window behaves like an infinite mass and never moves.
@@ -69,11 +76,16 @@ v2n' = ((m2 - e*m1) * v2n + (1 + e) * m1 * v1n) / (m1 + m2)
 
 Window mass is its screen area in px², so a large window barely slows down when it hits a
 small one — which is what "more mass" intuitively implies. The overlap is corrected along the
-impact normal so the windows never stay stuck inside each other.
+impact normal by moving the body being stepped; the other window receives its share through the
+velocity exchange.
 
-Windows the dragged window already overlapped when the flight started (a large window behind it, for
-example) are not obstacles until it has left them completely: a window cannot hit something it has
-been sitting on top of all along. That rule is what keeps a launch from turning into a wild bounce.
+The collision rule is based on the previous rectangle only: a pair only collides when the two
+rectangles were disjoint before the move and intersect now. A window that was launched while already
+overlapping another window (a large window behind it, for example) therefore passes through it until
+they have separated, and collides normally afterwards. The same rule applies to every pair of bodies
+and static obstacles, so stacked windows do not explode apart and there is no per-body ignore list.
+While the user holds a window with the left mouse button it is excluded from the simulation, so
+dragging never fights gravity; on release it rejoins at its actual rectangle.
 
 With **ScreenPortal** enabled the desktop edges no longer reflect: once a window has completely left
 the virtual desktop (the bounding box of all monitors) through one edge it is translated to the
@@ -91,9 +103,9 @@ it straddles the seam the window is allowed to sit partly outside the desktop bo
 | Gravity `g` (px/s²) | 980 | Constant gravity acceleration; `0` disables gravity. `inf` is clamped to the maximum supported value (`1 000 000`). |
 | Gravity direction (deg) | 270 | Pull direction: `0` = right, `90` = up, `180` = left, `270` = down. |
 | Launch speed threshold (px/s) | 140 | Release slower than this and the window just stops where it is. `inf` = never launch. |
-| Rest speed (px/s) | 25 | Below this speed the window is considered at rest (with gravity, only while supported). `inf` stops at once. |
+| Rest speed (px/s) | 25 | Below this speed the window is considered at rest and its velocity is zeroed (with gravity only while supported by a wall or another window; it is re-accelerated whenever gravity can pull it). `inf` stops at once. |
 | Speed cap (px/s) | 8000 | Upper bound for the velocity. `inf` = no cap. |
-| Max flight time (s) | 15 | Positioning stops after this long even if the window still moves. `inf` = forever. |
+| Max flight time (s) | 15 | The launch impulse expires after this long (velocity is zeroed); gravity, if enabled, can pull the window again from rest. `inf` = never expires. |
 | Collision model | Movable obstacle | `Movable obstacle` (two-body impact, the hit window is pushed too) or `Solid obstacle` (nothing else moves). |
 | ScreenPortal | off | Wrap around the virtual desktop edges (out one side, in the opposite side) instead of bouncing. |
 
@@ -131,7 +143,8 @@ profile: it is read at startup and written by **Apply**.
 Notes and limitations:
 
 - Maximised, minimised, DWM-cloaked windows, `WS_EX_TOOLWINDOW` palettes and shell chrome
-  (taskbar, desktop, notification overflow) are ignored entirely.
+  (taskbar, desktop, notification overflow) are ignored entirely. Maximised, topmost, owned and
+  fixed-size windows stay static obstacles even though every ordinary window is a body.
 - A window can never be parked outside the desktop: the desktop box clamp is applied after every
   collision, and a hung or pinned window is never moved at all. The only exception is `ScreenPortal`,
   where a window may straddle the seam while it leaves one edge and enters the other.
@@ -140,7 +153,8 @@ Notes and limitations:
   the simulation thread.
 - Something must be *observed* to be a drag: the window rectangle has to follow the cursor.
   Dragging inside a document (text selection) therefore never launches a flight.
-- Grabbing a flying window again cancels its flight immediately.
+- Pressing the left button on a window pauses the simulation for that window while it is held;
+  grabbing a flying window therefore stops it immediately, and it resumes on release.
 - The settings dialog uses stock Win32 controls: no WinForms/WPF, which is what keeps Native AOT
   viable and the binary small.
 

@@ -378,7 +378,7 @@ internal sealed class SettingsWindow : NativeWindow
     {
         BouncerSettings settings = _engine.Settings;
         string text =
-            "Kinetic: " + _engine.ActiveBodies +
+            "Moving: " + _engine.ActiveBodies + " / " + _engine.TrackedWindows +
             "  |  k=" + FormatNumber(settings.AirDragPerSecond) +
             "  |  e=" + FormatNumber(settings.Restitution) +
             "  |  g=" + FormatNumber(settings.Gravity) + "@" + FormatNumber(settings.GravityDirectionDegrees) + "deg" +

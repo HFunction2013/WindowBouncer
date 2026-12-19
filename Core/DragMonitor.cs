@@ -29,6 +29,7 @@ public sealed class DragMonitor
     private RectD _lastRect;
     private bool _moved;
     private IntPtr _pendingDragStart;
+    private IntPtr _pendingRelease;
     private LaunchCandidate? _pendingLaunch;
 
     /// <summary>Window that started being dragged this tick (the engine cancels its flight).</summary>
@@ -36,6 +37,14 @@ public sealed class DragMonitor
     {
         IntPtr hwnd = _pendingDragStart;
         _pendingDragStart = IntPtr.Zero;
+        return hwnd;
+    }
+
+    /// <summary>Window whose left button was released this tick (the user is no longer holding it).</summary>
+    public IntPtr TakeRelease()
+    {
+        IntPtr hwnd = _pendingRelease;
+        _pendingRelease = IntPtr.Zero;
         return hwnd;
     }
 
@@ -105,6 +114,7 @@ public sealed class DragMonitor
         if (!NativeMethods.GetWindowRect(_target, out rect))
         {
             // The window disappeared mid-drag.
+            _pendingRelease = _target;
             _target = IntPtr.Zero;
             return;
         }
@@ -129,7 +139,17 @@ public sealed class DragMonitor
         IntPtr target = _target;
         _target = IntPtr.Zero;
 
-        if (target == IntPtr.Zero || !_moved)
+        if (target == IntPtr.Zero)
+        {
+            _samples.Clear();
+            return;
+        }
+
+        // Always report the release, even for a plain click without movement: the window goes
+        // back into the simulation at rest.
+        _pendingRelease = target;
+
+        if (!_moved)
         {
             _samples.Clear();
             return;
