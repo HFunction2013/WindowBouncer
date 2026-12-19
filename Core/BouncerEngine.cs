@@ -33,20 +33,16 @@ public sealed class BouncerEngine : IDisposable
 
     public int ActiveBodies => _simulation.ActiveCount;
 
+    public int TrackedWindows => _simulation.BodyCount;
+
     public void Start()
     {
-        _simulation.RefreshObstacles(0, force: true);
         _thread.Start();
     }
 
     public void UpdateSettings(BouncerSettings settings)
     {
-        BouncerSettings sanitized = settings.Sanitized();
-        _settings = sanitized;
-        if (!sanitized.Enabled)
-        {
-            _simulation.RequestClear();
-        }
+        _settings = settings.Sanitized();
     }
 
     private void RunLoop()
@@ -70,7 +66,13 @@ public sealed class BouncerEngine : IDisposable
                 IntPtr dragStart = _dragMonitor.TakeDragStart();
                 if (dragStart != IntPtr.Zero)
                 {
-                    _simulation.Kill(dragStart);
+                    _simulation.BeginDrag(dragStart);
+                }
+
+                IntPtr dragEnd = _dragMonitor.TakeRelease();
+                if (dragEnd != IntPtr.Zero)
+                {
+                    _simulation.EndDrag(dragEnd);
                 }
 
                 LaunchCandidate? launch = _dragMonitor.TakeLaunch();

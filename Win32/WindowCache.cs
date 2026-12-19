@@ -145,11 +145,13 @@ internal static class ScreenMetrics
 }
 
 /// <summary>
-/// A static top-level window the moving window can bounce off. <see cref="Movable"/> says whether
-/// it is a plain application window that may itself be pushed (two-body mode); shell chrome,
-/// maximised windows, topmost windows and dialogs stay immovable no matter what.
+/// A top-level window snapshot. <see cref="Movable"/> says whether it is a plain application
+/// window that is simulated as a physics body (and can be pushed); shell chrome, maximised
+/// windows, topmost windows and dialogs stay immovable static obstacles no matter what.
+/// <see cref="PrevRect"/> is the rectangle from the previous refresh: a collision is only resolved
+/// when the two rectangles were disjoint before the move.
 /// </summary>
-internal readonly record struct Obstacle(IntPtr Hwnd, RectD Rect, bool Movable);
+internal readonly record struct Obstacle(IntPtr Hwnd, RectD Rect, RectD PrevRect, bool Movable);
 
 /// <summary>
 /// Cached snapshots of every other top-level window. Enumerating windows is expensive, so the
@@ -185,6 +187,7 @@ internal sealed class WindowCache
 
     private readonly List<Obstacle> _obstacles = new(64);
     private readonly List<Obstacle> _build = new(64);
+    private readonly List<Obstacle> _next = new(64);
     private readonly NativeMethods.EnumWindowsProc _callback;
     private readonly IntPtr _classNameBuffer;
     private IReadOnlyCollection<IntPtr> _excluded = Array.Empty<IntPtr>();
@@ -218,8 +221,26 @@ internal sealed class WindowCache
         _build.Clear();
         NativeMethods.EnumWindows(_callback, IntPtr.Zero);
 
+        // Carry the previous rectangle of every window over so pair checks can tell an already
+        // overlapping pair from a fresh contact.
+        _next.Clear();
+        foreach (Obstacle fresh in _build)
+        {
+            RectD previous = fresh.Rect;
+            foreach (Obstacle old in _obstacles)
+            {
+                if (old.Hwnd == fresh.Hwnd)
+                {
+                    previous = old.Rect;
+                    break;
+                }
+            }
+
+            _next.Add(fresh with { PrevRect = previous });
+        }
+
         _obstacles.Clear();
-        _obstacles.AddRange(_build);
+        _obstacles.AddRange(_next);
     }
 
     private int OnWindow(IntPtr hwnd, IntPtr lParam)
@@ -241,7 +262,7 @@ internal sealed class WindowCache
             return 1;
         }
 
-        _build.Add(new Obstacle(hwnd, r, IsMovable(hwnd)));
+        _build.Add(new Obstacle(hwnd, r, r, IsMovable(hwnd)));
         return 1;
     }
 

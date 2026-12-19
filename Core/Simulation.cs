@@ -3,12 +3,15 @@ using WindowBouncer.Win32;
 namespace WindowBouncer.Core;
 
 /// <summary>
-/// The physics world: a small set of kinetic windows plus the static windows they can hit.
+/// The physics world: every visible ordinary application window is a persistent body; maximised,
+/// topmost, owned and fixed-size windows plus shell chrome are static obstacles.
 /// <para>
 /// Motion model: <c>dv/dt = a - k * v</c>, where <c>a</c> is the gravity pull along
 /// <see cref="BouncerSettings.GravityDirectionDegrees"/> and <c>k</c> the air drag. The equation is
 /// integrated exactly each substep, so neither the decay nor the gravity fall depends on the tick
-/// rate. <c>k = infinity</c> extinguishes every velocity immediately.
+/// rate. <c>k = infinity</c> extinguishes every velocity immediately. Gravity acts on stationary
+/// windows as well: a window that rests on another window falls again as soon as that support moves
+/// away.
 /// </para>
 /// <para>
 /// Collision model: axis-aligned penetration is resolved along the axis of least penetration;
@@ -19,148 +22,326 @@ namespace WindowBouncer.Core;
 /// which conserves momentum always and mechanical energy when <c>e = 1</c>.
 /// </para>
 /// <para>
-/// Two rules keep the world stable: a body never collides with a window it was already overlapping
-/// when its flight started (otherwise a maximised window behind it would throw it off screen), and
-/// the screen edges are resolved last so a window can never be pushed outside the desktop. With
-/// <see cref="BouncerSettings.ScreenPortal"/> the desktop edges wrap around instead of reflecting.
+/// Collision rule: two rectangles only collide when they did not intersect before the move
+/// (previous step) and intersect now. Windows that already overlap - for example a window that was
+/// launched while overlapping another one - pass through each other until they have separated,
+/// and can collide normally afterwards. The screen edges are resolved last so a window can never be
+/// pushed outside the desktop. With <see cref="BouncerSettings.ScreenPortal"/> the desktop edges
+/// wrap around instead of reflecting.
 /// </para>
 /// </summary>
 public sealed class Simulation
 {
-    private const double PenetrationSlop = 0.5;
+    /// <summary>
+    /// Extra distance added to every positional correction. Kept at zero: a positive gap would let
+    /// gravity accelerate a resting window into a fresh impact on every tick.
+    /// </summary>
+    private const double PenetrationSlop = 0.0;
+
+    private const double MovingSpeedThreshold = 0.5;
 
     private readonly WindowCache _cache = new();
-    private readonly List<Body> _bodies = new(8);
-    private readonly List<Body> _finished = new(8);
-    private readonly List<IntPtr> _exclude = new(8);
-    private volatile bool _clearRequested;
+    private readonly List<Body> _bodies = new(32);
+    private readonly List<IntPtr> _held = new(4);
+    private readonly List<IntPtr> _exclude = new(4);
+    private bool _forceRefresh = true;
+    private bool _wasEnabled;
 
-    public int ActiveCount => _bodies.Count;
+    /// <summary>Number of windows that are part of the simulation.</summary>
+    public int BodyCount => _bodies.Count;
 
-    public void RequestClear() => _clearRequested = true;
-
-    public void RefreshObstacles(double now, bool force = false)
+    /// <summary>Number of bodies that are currently moving.</summary>
+    public int ActiveCount
     {
-        _exclude.Clear();
-        foreach (Body body in _bodies)
+        get
         {
-            _exclude.Add(body.Hwnd);
-        }
+            int count = 0;
+            foreach (Body body in _bodies)
+            {
+                if (body.Velocity.Length > MovingSpeedThreshold)
+                {
+                    count++;
+                }
+            }
 
-        double interval = _bodies.Count > 0 ? WindowCache.ActiveRefreshSeconds : WindowCache.IdleRefreshSeconds;
-        _cache.Refresh(now, _exclude, force, interval);
+            return count;
+        }
     }
 
+    /// <summary>
+    /// The user pressed the left button on this window: it is held by the user, so the simulation
+    /// stops driving it until it is released.
+    /// </summary>
+    public void BeginDrag(IntPtr hwnd)
+    {
+        RemoveBody(hwnd);
+        if (!_held.Contains(hwnd))
+        {
+            _held.Add(hwnd);
+        }
+
+        _forceRefresh = true;
+    }
+
+    /// <summary>The user released the window: it rejoins the simulation at its current rectangle, at rest.</summary>
+    public void EndDrag(IntPtr hwnd)
+    {
+        _held.Remove(hwnd);
+        AdoptWindow(hwnd);
+        _forceRefresh = true;
+    }
+
+    /// <summary>Gives a released window the measured release velocity.</summary>
     public void Launch(LaunchCandidate candidate, BouncerSettings settings, double now)
     {
-        if (FindBody(candidate.Hwnd, null) is not null)
+        _held.Remove(candidate.Hwnd);
+        _forceRefresh = true;
+
+        if (candidate.Rect.Width <= 0 || candidate.Rect.Height <= 0 || !NativeMethods.IsWindow(candidate.Hwnd))
         {
             return;
         }
 
-        if (candidate.Rect.Width <= 0 || candidate.Rect.Height <= 0)
-        {
-            return;
-        }
-
-        // Fresh obstacle picture before seeding the ignore set.
-        RefreshObstacles(now, force: true);
-
-        Vec2 velocity = candidate.Velocity.ClampedTo(settings.MaxSpeed);
-        Body body = new(candidate.Hwnd, candidate.Rect, velocity, MassOf(candidate.Rect));
-
-        foreach (Obstacle obstacle in _cache.Obstacles)
-        {
-            if (obstacle.Hwnd != body.Hwnd && body.Rect.Intersects(obstacle.Rect))
-            {
-                body.Ignored.Add(obstacle.Hwnd);
-            }
-        }
-
-        _bodies.Add(body);
-        RefreshObstacles(now, force: true);
-    }
-
-    public void Kill(IntPtr hwnd)
-    {
-        Body? body = FindBody(hwnd, null);
+        Body? body = FindBody(candidate.Hwnd);
         if (body is null)
         {
-            return;
+            body = new Body(candidate.Hwnd, candidate.Rect, Vec2.Zero, MassOf(candidate.Rect));
+            _bodies.Add(body);
         }
 
-        body.Velocity = Vec2.Zero;
-        body.Settled = true;
-        _bodies.Remove(body);
-        _finished.Add(body);
+        body.Rect = candidate.Rect;
+        body.PrevRect = candidate.Rect;
+        body.Mass = MassOf(candidate.Rect);
+        body.Velocity = candidate.Velocity.ClampedTo(settings.MaxSpeed);
+        body.FlightSeconds = 0;
+        body.RestSeconds = 0;
+        body.InContact = false;
+        body.AppliedX = (int)Math.Round(candidate.Rect.Left);
+        body.AppliedY = (int)Math.Round(candidate.Rect.Top);
     }
 
     public void Step(double dt, BouncerSettings settings, double now)
     {
-        if (_clearRequested)
+        for (int i = _held.Count - 1; i >= 0; i--)
         {
-            _clearRequested = false;
-            _bodies.Clear();
-            _finished.Clear();
-        }
-
-        for (int i = _bodies.Count - 1; i >= 0; i--)
-        {
-            if (!NativeMethods.IsWindow(_bodies[i].Hwnd))
+            if (!NativeMethods.IsWindow(_held[i]))
             {
-                _bodies.RemoveAt(i);
+                _held.RemoveAt(i);
             }
         }
 
-        if (_bodies.Count == 0)
+        if (!settings.Enabled)
         {
-            _finished.Clear();
-            RefreshObstacles(now);
+            // Effect switched off: stop touching the windows; they stay where they are.
+            _bodies.Clear();
+            _wasEnabled = false;
+            RefreshObstacles(now, force: _forceRefresh, active: false);
+            _forceRefresh = false;
             return;
         }
 
-        RefreshObstacles(now);
-        RectD bounds = _cache.Bounds;
-
-        // The body list may grow while stepping (a hit window becomes kinetic), hence the live count.
-        for (int i = 0; i < _bodies.Count; i++)
+        if (!_wasEnabled)
         {
-            Body body = _bodies[i];
-            if (!body.Settled)
-            {
-                StepBody(body, bounds, settings, dt);
-            }
+            _wasEnabled = true;
+            _forceRefresh = true;
         }
 
-        for (int i = _bodies.Count - 1; i >= 0; i--)
+        RefreshObstacles(now, force: _forceRefresh, active: settings.Gravity > 0 || AnyBodyMoving());
+        _forceRefresh = false;
+
+        SyncBodies();
+
+        if (_bodies.Count == 0)
         {
-            Body body = _bodies[i];
-            if (HasSettled(body, settings))
-            {
-                body.Velocity = Vec2.Zero;
-                body.Settled = true;
-                _bodies.RemoveAt(i);
-                _finished.Add(body);
-            }
+            return;
+        }
+
+        RectD bounds = _cache.Bounds;
+
+        // Previous-frame rectangle for every pair check at the start of the tick.
+        foreach (Body body in _bodies)
+        {
+            body.PrevRect = body.Rect;
+        }
+
+        for (int i = 0; i < _bodies.Count; i++)
+        {
+            StepBody(_bodies[i], bounds, settings, dt);
         }
     }
 
     /// <summary>Pushes the integrated positions to the window manager (one move per changed window).</summary>
     public void Apply(BouncerSettings settings)
     {
-        RectD bounds = _cache.Bounds;
+        if (!settings.Enabled)
+        {
+            return;
+        }
 
+        RectD bounds = _cache.Bounds;
         foreach (Body body in _bodies)
         {
             ApplyPosition(body, bounds, settings.ScreenPortal);
         }
+    }
 
-        foreach (Body body in _finished)
+    private bool AnyBodyMoving()
+    {
+        foreach (Body body in _bodies)
         {
-            ApplyPosition(body, bounds, settings.ScreenPortal);
+            if (body.Velocity.Length > MovingSpeedThreshold)
+            {
+                return true;
+            }
         }
 
-        _finished.Clear();
+        return false;
+    }
+
+    private void RefreshObstacles(double now, bool force, bool active)
+    {
+        _exclude.Clear();
+        foreach (IntPtr hwnd in _held)
+        {
+            _exclude.Add(hwnd);
+        }
+
+        double interval = active ? WindowCache.ActiveRefreshSeconds : WindowCache.IdleRefreshSeconds;
+        _cache.Refresh(now, _exclude, force, interval);
+    }
+
+    /// <summary>
+    /// Keeps the body list in sync with the window snapshot: new ordinary windows join the
+    /// simulation at rest, vanished or no-longer-ordinary windows leave it, and external moves or
+    /// resizes (done by the application itself, snap animations, keyboard moves...) are adopted.
+    /// </summary>
+    private void SyncBodies()
+    {
+        for (int i = _bodies.Count - 1; i >= 0; i--)
+        {
+            Body body = _bodies[i];
+            if (!NativeMethods.IsWindow(body.Hwnd))
+            {
+                _bodies.RemoveAt(i);
+                continue;
+            }
+
+            bool found = false;
+            bool movable = false;
+            RectD actual = body.Rect;
+            foreach (Obstacle obstacle in _cache.Obstacles)
+            {
+                if (obstacle.Hwnd == body.Hwnd)
+                {
+                    found = true;
+                    movable = obstacle.Movable;
+                    actual = obstacle.Rect;
+                    break;
+                }
+            }
+
+            if (!found || !movable)
+            {
+                _bodies.RemoveAt(i);
+                continue;
+            }
+
+            SyncExternalChange(body, actual);
+        }
+
+        foreach (Obstacle obstacle in _cache.Obstacles)
+        {
+            if (!obstacle.Movable || FindBody(obstacle.Hwnd) is not null)
+            {
+                continue;
+            }
+
+            Body body = new(obstacle.Hwnd, obstacle.Rect, Vec2.Zero, MassOf(obstacle.Rect))
+            {
+                AppliedX = (int)Math.Round(obstacle.Rect.Left),
+                AppliedY = (int)Math.Round(obstacle.Rect.Top),
+            };
+            body.PrevRect = obstacle.Rect;
+            _bodies.Add(body);
+        }
+    }
+
+    private static void SyncExternalChange(Body body, RectD actual)
+    {
+        // A resize never comes from the simulation (SetWindowPos keeps the size), so it is always
+        // an external change. A move is only trusted once the body has been still for a while:
+        // while it moves, the real window may legitimately lag behind SetWindowPos.
+        bool resized = Math.Abs(actual.Width - body.Rect.Width) > 1.0 ||
+                       Math.Abs(actual.Height - body.Rect.Height) > 1.0;
+        const double PositionTolerance = 4.0;
+        bool moved = body.RestSeconds >= 0.25 &&
+                     (Math.Abs(actual.Left - body.Rect.Left) > PositionTolerance ||
+                      Math.Abs(actual.Top - body.Rect.Top) > PositionTolerance);
+
+        if (!resized && !moved)
+        {
+            return;
+        }
+
+        // Something else moved or resized the window. Follow it instead of fighting it; the new
+        // rectangle counts as already occupied so the move itself is not treated as a collision.
+        body.Rect = actual;
+        body.PrevRect = actual;
+        body.Mass = MassOf(actual);
+        body.AppliedX = (int)Math.Round(actual.Left);
+        body.AppliedY = (int)Math.Round(actual.Top);
+        body.RestSeconds = 0;
+        if (moved && !resized)
+        {
+            body.Velocity = Vec2.Zero;
+        }
+    }
+
+    private void AdoptWindow(IntPtr hwnd)
+    {
+        if (!NativeMethods.IsWindow(hwnd) || !NativeMethods.GetWindowRect(hwnd, out NativeMethods.RECT rect))
+        {
+            return;
+        }
+
+        RectD actual = RectD.FromLtrb(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        if (actual.Width <= 0 || actual.Height <= 0)
+        {
+            return;
+        }
+
+        Body? body = FindBody(hwnd);
+        if (body is null)
+        {
+            body = new Body(hwnd, actual, Vec2.Zero, MassOf(actual))
+            {
+                AppliedX = (int)Math.Round(actual.Left),
+                AppliedY = (int)Math.Round(actual.Top),
+            };
+            body.PrevRect = actual;
+            _bodies.Add(body);
+            return;
+        }
+
+        body.Rect = actual;
+        body.PrevRect = actual;
+        body.Velocity = Vec2.Zero;
+        body.Mass = MassOf(actual);
+        body.FlightSeconds = 0;
+        body.RestSeconds = 0;
+        body.AppliedX = (int)Math.Round(actual.Left);
+        body.AppliedY = (int)Math.Round(actual.Top);
+    }
+
+    private void RemoveBody(IntPtr hwnd)
+    {
+        for (int i = _bodies.Count - 1; i >= 0; i--)
+        {
+            if (_bodies[i].Hwnd == hwnd)
+            {
+                _bodies.RemoveAt(i);
+            }
+        }
     }
 
     private static void ApplyPosition(Body body, RectD bounds, bool portal)
@@ -216,6 +397,13 @@ public sealed class Simulation
     private void StepBody(Body body, RectD bounds, BouncerSettings settings, double dt)
     {
         body.FlightSeconds += dt;
+        if (body.FlightSeconds > settings.MaxFlightSeconds)
+        {
+            // The launch impulse has expired; gravity (if any) pulls the window again from rest.
+            body.Velocity = Vec2.Zero;
+            body.FlightSeconds = 0;
+        }
+
         body.InContact = false;
         body.Velocity = body.Velocity.ClampedTo(settings.MaxSpeed);
 
@@ -224,6 +412,7 @@ public sealed class Simulation
         {
             // Infinite drag extinguishes every velocity at once, gravity's pull included.
             body.Velocity = Vec2.Zero;
+            body.FlightSeconds = 0;
             return;
         }
 
@@ -237,11 +426,23 @@ public sealed class Simulation
 
         for (int step = 0; step < substeps; step++)
         {
+            body.PrevRect = body.Rect;
             Integrate(body, accel, drag, h, settings.MaxSpeed);
 
             // Obstacles first, edges last: the edges have the final say about the position.
             ResolveObstacles(body, settings);
             ResolveWalls(body, bounds, settings);
+        }
+
+        if (IsAtRest(body, settings))
+        {
+            body.Velocity = Vec2.Zero;
+            body.FlightSeconds = 0;
+            body.RestSeconds += dt;
+        }
+        else
+        {
+            body.RestSeconds = 0;
         }
     }
 
@@ -298,13 +499,8 @@ public sealed class Simulation
         body.Velocity = (body.Velocity * decay + accel * aFactor).ClampedTo(maxSpeed);
     }
 
-    private static bool HasSettled(Body body, BouncerSettings settings)
+    private static bool IsAtRest(Body body, BouncerSettings settings)
     {
-        if (body.Settled || body.FlightSeconds > settings.MaxFlightSeconds)
-        {
-            return true;
-        }
-
         if (double.IsPositiveInfinity(settings.StopSpeed))
         {
             // Rest speed = infinity: every speed counts as at rest, so the window stops at once.
@@ -450,21 +646,14 @@ public sealed class Simulation
 
     private void ResolveObstacles(Body body, BouncerSettings settings)
     {
+        RectD previous = body.PrevRect;
+
         foreach (Obstacle obstacle in _cache.Obstacles)
         {
-            if (obstacle.Hwnd == body.Hwnd)
+            if (obstacle.Hwnd == body.Hwnd || obstacle.Movable)
             {
-                continue;
-            }
-
-            if (body.Ignored.Count > 0 && body.Ignored.Contains(obstacle.Hwnd))
-            {
-                // Has the body left the window it started inside? Then it becomes solid again.
-                if (!body.Rect.Intersects(obstacle.Rect))
-                {
-                    body.Ignored.Remove(obstacle.Hwnd);
-                }
-
+                // Ordinary windows are simulated as bodies; the body/body pass below uses their
+                // live rectangles and velocities instead of the cached snapshot.
                 continue;
             }
 
@@ -473,19 +662,13 @@ public sealed class Simulation
                 continue;
             }
 
-            if (FindBody(obstacle.Hwnd, body) is not null)
+            if (previous.Intersects(obstacle.PrevRect))
             {
-                // Already kinetic: the body/body pass below uses its live rectangle.
+                // Already overlapping before this move: no collision until they have separated.
                 continue;
             }
 
-            Body? other = null;
-            if (settings.Mode == CollisionMode.TwoBody && obstacle.Movable)
-            {
-                other = Promote(obstacle);
-            }
-
-            ResolveCollision(body, obstacle.Rect, other, settings);
+            ResolveCollision(body, obstacle.Rect, null, Vec2.Zero, settings);
         }
 
         for (int i = 0; i < _bodies.Count; i++)
@@ -496,54 +679,40 @@ public sealed class Simulation
                 continue;
             }
 
-            if (other.Ignored.Contains(body.Hwnd))
-            {
-                continue;
-            }
-
             if (!body.Rect.Intersects(other.Rect))
             {
                 continue;
             }
 
-            ResolveCollision(body, other.Rect, other, settings);
-        }
-    }
-
-    /// <summary>
-    /// Turns a hit window into a body. Only ordinary application windows reach this point (see
-    /// <see cref="Obstacle.Movable"/>), so dialogs, maximised windows and shell chrome are never
-    /// repositioned behind the user's back.
-    /// </summary>
-    private Body? Promote(Obstacle obstacle)
-    {
-        if (!NativeMethods.IsWindow(obstacle.Hwnd) || NativeMethods.IsZoomed(obstacle.Hwnd))
-        {
-            return null;
-        }
-
-        Body body = new(obstacle.Hwnd, obstacle.Rect, Vec2.Zero, MassOf(obstacle.Rect));
-
-        // Everything it already overlaps stays intangible, exactly like for a launched window.
-        foreach (Obstacle other in _cache.Obstacles)
-        {
-            if (other.Hwnd != obstacle.Hwnd && body.Rect.Intersects(other.Rect))
+            if (previous.Intersects(other.PrevRect))
             {
-                body.Ignored.Add(other.Hwnd);
+                // Already overlapping before this move: pass through until separated.
+                continue;
+            }
+
+            if (settings.Mode == CollisionMode.TwoBody)
+            {
+                ResolveCollision(body, other.Rect, other, Vec2.Zero, settings);
+            }
+            else
+            {
+                // Solid obstacle model: the other window behaves like an infinite mass that moves
+                // with its own velocity, so its motion still pushes the body away.
+                ResolveCollision(body, other.Rect, null, other.Velocity, settings);
             }
         }
-
-        body.AppliedX = (int)Math.Round(obstacle.Rect.Left);
-        body.AppliedY = (int)Math.Round(obstacle.Rect.Top);
-        _bodies.Add(body);
-        return body;
     }
 
     /// <summary>
     /// Resolves one overlap along the axis of least penetration. <paramref name="other"/> is null
-    /// when the obstacle is treated as an immovable wall.
+    /// when the obstacle is treated as an immovable wall moving at <paramref name="obstacleVelocity"/>.
     /// </summary>
-    private static void ResolveCollision(Body body, RectD obstacle, Body? other, BouncerSettings settings)
+    private static void ResolveCollision(
+        Body body,
+        RectD obstacle,
+        Body? other,
+        Vec2 obstacleVelocity,
+        BouncerSettings settings)
     {
         double penLeft = body.Rect.Right - obstacle.Left;
         double penRight = obstacle.Right - body.Rect.Left;
@@ -571,25 +740,19 @@ public sealed class Simulation
             penetration = penY;
         }
 
-        // The windows touched: gravity can let a slow body settle on this support.
+        // The windows touched: gravity can let a slow body rest on this support.
         body.InContact = true;
         if (other is not null)
         {
             other.InContact = true;
         }
 
-        // Positional correction along the impact normal.
+        // Positional correction along the impact normal. Only the moving body is separated; the
+        // hit window receives its share through the velocity exchange. Splitting the correction
+        // between both windows leaves sub-pixel residual overlaps once a stack rests on a wall,
+        // and the previous-frame rule would then stop resolving the contact.
         double separation = penetration + PenetrationSlop;
-        if (other is null)
-        {
-            body.Rect = body.Rect.Offset(normal.X * separation, normal.Y * separation);
-        }
-        else
-        {
-            double half = separation * 0.5;
-            body.Rect = body.Rect.Offset(normal.X * half, normal.Y * half);
-            other.Rect = other.Rect.Offset(-normal.X * half, -normal.Y * half);
-        }
+        body.Rect = body.Rect.Offset(normal.X * separation, normal.Y * separation);
 
         double vn1 = body.Velocity.Dot(normal);
         Vec2 tangent1 = body.Velocity - normal * vn1;
@@ -600,14 +763,15 @@ public sealed class Simulation
         double newVn1;
         if (other is null)
         {
-            if (vn1 >= 0)
+            double vn2 = obstacleVelocity.Dot(normal);
+            if (vn1 - vn2 >= 0)
             {
                 // Already separating: only the overlap needed fixing.
                 return;
             }
 
-            // Infinite mass: pure reflection with restitution.
-            newVn1 = -e * vn1;
+            // Infinite mass: reflect the relative normal velocity with restitution.
+            newVn1 = vn2 - e * (vn1 - vn2);
         }
         else
         {
@@ -632,11 +796,11 @@ public sealed class Simulation
         body.Velocity = tangent1 + normal * newVn1;
     }
 
-    private Body? FindBody(IntPtr hwnd, Body? except)
+    private Body? FindBody(IntPtr hwnd)
     {
         foreach (Body body in _bodies)
         {
-            if (body.Hwnd == hwnd && !ReferenceEquals(body, except))
+            if (body.Hwnd == hwnd)
             {
                 return body;
             }
