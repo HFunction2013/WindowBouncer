@@ -146,8 +146,8 @@ internal static class ScreenMetrics
 
 /// <summary>
 /// A top-level window snapshot. <see cref="Movable"/> says whether it is a plain application
-/// window that is simulated as a physics body (and can be pushed); shell chrome, maximised
-/// windows, topmost windows and dialogs stay immovable static obstacles no matter what.
+/// window that is simulated as a physics body (and can be pushed); shell chrome, tool palettes,
+/// minimised and maximised windows stay immovable static obstacles.
 /// <see cref="PrevRect"/> is the rectangle from the previous refresh: a collision is only resolved
 /// when the two rectangles were disjoint before the move.
 /// </summary>
@@ -189,7 +189,6 @@ internal sealed class WindowCache
     private readonly List<Obstacle> _build = new(64);
     private readonly List<Obstacle> _next = new(64);
     private readonly NativeMethods.EnumWindowsProc _callback;
-    private readonly IntPtr _classNameBuffer;
     private IReadOnlyCollection<IntPtr> _excluded = Array.Empty<IntPtr>();
     private double _lastRefresh = double.NegativeInfinity;
     private double _interval = IdleRefreshSeconds;
@@ -197,7 +196,6 @@ internal sealed class WindowCache
     public WindowCache()
     {
         _callback = OnWindow;
-        _classNameBuffer = Marshal.AllocHGlobal(256 * sizeof(char));
     }
 
     public IReadOnlyList<Obstacle> Obstacles => _obstacles;
@@ -288,12 +286,6 @@ internal sealed class WindowCache
             return false;
         }
 
-        long extendedStyle = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE);
-        if ((extendedStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0)
-        {
-            return false;
-        }
-
         // DWM-cloaked windows (mostly suspended UWP shells) are invisible but keep a valid rect.
         int cloaked;
         if (NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 &&
@@ -307,58 +299,64 @@ internal sealed class WindowCache
             return false;
         }
 
-        NativeMethods.RECT rect;
-        if (!NativeMethods.GetWindowRect(hwnd, out rect))
-        {
-            return false;
-        }
-
-        double area = (double)Math.Max(0, rect.Right - rect.Left) * Math.Max(0, rect.Bottom - rect.Top);
-        // The desktop / WorkerW shells cover the whole virtual screen; they are never interesting.
-        if (area >= Bounds.Area * 0.9)
-        {
-            return false;
-        }
-
         return true;
     }
 
     /// <summary>
-    /// Only ordinary resizable application windows may be pushed by an impact. Maximised windows
-    /// (their rectangle is the whole monitor), topmost windows, owned dialogs and fixed-size
-    /// dialogs are immovable: moving them makes applications jump, resize or flash.
+    /// Window-like application windows are simulated as bodies: owned dialogs, topmost windows,
+    /// fixed-size windows and modern frameless resizable windows all qualify. A window only stays
+    /// static when it is maximised (its rectangle is the whole monitor), when it has neither a
+    /// caption nor a resize frame (borderless overlays, splash popups) or when it is too small to
+    /// be a real window.
     /// </summary>
-    private static bool IsMovable(IntPtr hwnd)
+    internal static bool IsMovable(IntPtr hwnd)
     {
         if (NativeMethods.IsZoomed(hwnd))
         {
             return false;
         }
 
-        if ((NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_TOPMOST) != 0)
-        {
-            return false;
-        }
-
-        if (NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER) != IntPtr.Zero)
-        {
-            return false;
-        }
-
         long style = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_STYLE);
-        return (style & NativeMethods.WS_CAPTION) == NativeMethods.WS_CAPTION &&
-               (style & NativeMethods.WS_THICKFRAME) != 0;
+        bool caption = (style & NativeMethods.WS_CAPTION) == NativeMethods.WS_CAPTION;
+        bool resizable = (style & NativeMethods.WS_THICKFRAME) != 0;
+        if (!caption && !resizable)
+        {
+            return false;
+        }
+
+        // Tool windows are usually palettes, tooltips or IME lists; only a tool window that still
+        // carries full window chrome is an ordinary application window worth simulating.
+        long extendedStyle = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE);
+        if ((extendedStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0 && !(caption && resizable))
+        {
+            return false;
+        }
+
+        if (!NativeMethods.GetWindowRect(hwnd, out NativeMethods.RECT rect))
+        {
+            return false;
+        }
+
+        int width = rect.Right - rect.Left;
+        int height = rect.Bottom - rect.Top;
+        return width >= MinimumWindowWidth && height >= MinimumWindowHeight;
     }
 
-    private bool IsIgnoredClass(IntPtr hwnd)
+    /// <summary>Windows below this size are palettes, tooltips or stray popups, not app windows.</summary>
+    internal const int MinimumWindowWidth = 80;
+    internal const int MinimumWindowHeight = 40;
+
+    /// <summary>True when the window class belongs to the desktop shell or another ignored surface.</summary>
+    internal static bool IsIgnoredClass(IntPtr hwnd)
     {
-        int length = NativeMethods.GetClassName(hwnd, _classNameBuffer, 256);
+        var builder = new System.Text.StringBuilder(256);
+        int length = NativeMethods.GetClassName(hwnd, builder, builder.Capacity);
         if (length <= 0)
         {
             return false;
         }
 
-        string name = Marshal.PtrToStringUni(_classNameBuffer, length) ?? string.Empty;
+        string name = builder.ToString();
         foreach (string ignored in IgnoredClasses)
         {
             if (name == ignored)

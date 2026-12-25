@@ -14,11 +14,12 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
   integrated exactly each step, so the deceleration does not depend on the tick rate. Gravity
   (`g`, default `980 px/s²`) pulls along an adjustable direction (default `270°`, i.e. down);
   `g = 0` turns it off.
-- **Every ordinary window is simulated.** All visible resizable application windows are persistent
-  physics bodies, not only the one just dragged: with gravity enabled they all fall, collide and
-  stack, and a window resting on another falls again as soon as its support moves away. While the
-  user holds a window with the left mouse button it is taken out of the simulation and rejoins on
-  release (with the release velocity when it is fast enough).
+- **Every window-like application window is simulated.** All visible caption or resizable windows
+  are persistent physics bodies — including owned dialogs, topmost windows, fixed-size windows and
+  modern frameless resizable windows — not only the one just dragged: with gravity enabled they
+  all fall, collide and stack, and a window resting on another falls again as soon as its support
+  moves away. While the user holds a window with the left mouse button it is taken out of the
+  simulation and rejoins on release (with the release velocity when it is fast enough).
 - **Window-to-window collisions.** Impact is resolved along the axis of least penetration and the
   normal velocity component is solved as a 1D impact with restitution `e`. Two windows collide when
   their rectangles did not intersect before the move and do now; windows that already overlapped
@@ -27,8 +28,8 @@ A tiny tray application: **Native AOT, no .NET runtime needed, plain Win32 UI, n
   - *Movable obstacle* (default) — the hit window is pushed too; mass is proportional to window area.
   - *Solid obstacle* — the hit window behaves like an infinite mass and never moves.
     With `e = 1` the impact conserves both momentum and mechanical energy, with `e < 1`
-    the missing energy is absorbed. Only ordinary resizable application windows take part:
-    maximised windows, topmost windows, dialogs and shell chrome always stay solid.
+    the missing energy is absorbed. Only window-like application windows take part: shell chrome,
+    tool palettes and maximised windows always stay solid obstacles.
 - **Monitor walls.** Each monitor's own edges reflect the window with the same `e`, so a window
   never slides into the dead area of an uneven multi-monitor layout and disappears.
 - **ScreenPortal.** Optional mode (off by default) where the virtual desktop behaves like a torus:
@@ -89,8 +90,10 @@ dragging never fights gravity; on release it rejoins at its actual rectangle.
 
 With **ScreenPortal** enabled the desktop edges no longer reflect: once a window has completely left
 the virtual desktop (the bounding box of all monitors) through one edge it is translated to the
-opposite edge and keeps its velocity, so it flies out of one side and back in from the other. While
-it straddles the seam the window is allowed to sit partly outside the desktop box.
+opposite edge and keeps its velocity, so it flies out of one side and back in from the other. The
+position is wrapped modulo the desktop period, so even a window covering several periods in one
+substep lands inside the desktop box; while it straddles the seam it may sit partly outside the
+desktop box.
 
 ## Settings
 
@@ -104,12 +107,13 @@ it straddles the seam the window is allowed to sit partly outside the desktop bo
 | Gravity direction (deg) | 270 | Pull direction: `0` = right, `90` = up, `180` = left, `270` = down. |
 | Launch speed threshold (px/s) | 140 | Release slower than this and the window just stops where it is. `inf` = never launch. |
 | Rest speed (px/s) | 25 | Below this speed the window is considered at rest and its velocity is zeroed (with gravity only while supported by a wall or another window; it is re-accelerated whenever gravity can pull it). `inf` stops at once. |
-| Speed cap (px/s) | 8000 | Upper bound for the velocity. `inf` = no cap. |
+| Speed cap (px/s) | 8000 | Hard upper bound for the velocity, re-applied after every integration step, collision and wall bounce. `inf` = no cap. |
 | Max flight time (s) | 15 | The launch impulse expires after this long (velocity is zeroed); gravity, if enabled, can pull the window again from rest. `inf` = never expires. |
 | Collision model | Movable obstacle | `Movable obstacle` (two-body impact, the hit window is pushed too) or `Solid obstacle` (nothing else moves). |
 | ScreenPortal | off | Wrap around the virtual desktop edges (out one side, in the opposite side) instead of bouncing. |
 
-All numeric fields accept `inf` (also `infinity`, `+inf`, `∞`, any case). The **Fun** button fills
+All numeric fields accept `inf` (also `infinity`, `+inf`, `∞`, any case), and `inf` values are
+stored as named floating-point literals in `settings.json`. The **Fun** button fills
 the fields with the minimum-energy-loss preset (`g = 0`, `k = 0`, `e = 1`, friction `0`, launch
 threshold `10`, rest speed `2`, speed cap `inf`, max flight `inf`, movable collision model); it
 only fills the form, **Apply** still saves and activates it.
@@ -142,12 +146,16 @@ profile: it is read at startup and written by **Apply**.
 
 Notes and limitations:
 
-- Maximised, minimised, DWM-cloaked windows, `WS_EX_TOOLWINDOW` palettes and shell chrome
-  (taskbar, desktop, notification overflow) are ignored entirely. Maximised, topmost, owned and
-  fixed-size windows stay static obstacles even though every ordinary window is a body.
+- Minimised, DWM-cloaked windows and shell chrome (taskbar, desktop, notification overflow) are
+  ignored entirely. Maximised windows stay static obstacles (and are still collidable on a
+  single-monitor desktop); windows with neither a caption nor a resize frame, chrome-less
+  `WS_EX_TOOLWINDOW` palettes/tooltips and windows smaller than 80×40 also stay static. Owned
+  dialogs, topmost windows, fixed-size windows, frameless resizable windows and fully framed tool
+  windows are bodies like any other window.
 - A window can never be parked outside the desktop: the desktop box clamp is applied after every
-  collision, and a hung or pinned window is never moved at all. The only exception is `ScreenPortal`,
-  where a window may straddle the seam while it leaves one edge and enters the other.
+  collision, coordinates are range-checked before they are converted to integers, and a hung or
+  pinned window is never moved at all. The only exception is `ScreenPortal`, where the wrapped
+  position may straddle the seam while a window leaves one edge and enters the other.
 - Only the position of a window is animated; size, z-order and focus are never changed.
 - Windows are repositioned with `SWP_ASYNCWINDOWPOS`, so a hung target application cannot block
   the simulation thread.

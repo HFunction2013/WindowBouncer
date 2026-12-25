@@ -251,7 +251,7 @@ public sealed class DragMonitor
             return IntPtr.Zero;
         }
 
-        if ((NativeMethods.GetWindowLongPtr(root, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_TOOLWINDOW) != 0)
+        if (WindowCache.IsIgnoredClass(root))
         {
             return IntPtr.Zero;
         }
@@ -263,27 +263,8 @@ public sealed class DragMonitor
             return IntPtr.Zero;
         }
 
-        NativeMethods.RECT rect;
-        if (!NativeMethods.GetWindowRect(root, out rect))
-        {
-            return IntPtr.Zero;
-        }
-
-        double width = rect.Right - rect.Left;
-        double height = rect.Bottom - rect.Top;
-        if (width < 80 || height < 40)
-        {
-            // Taskbar, toolbars, stray popups.
-            return IntPtr.Zero;
-        }
-
-        RectD screen = ScreenMetrics.VirtualScreen();
-        if (width * height >= screen.Area * 0.9)
-        {
-            // Desktop shell.
-            return IntPtr.Zero;
-        }
-
-        return root;
+        // Same eligibility rules as the simulation bodies: captioned/resizable, full-chrome tool
+        // windows allowed, palettes/tooltips/stray popups and tiny windows rejected.
+        return WindowCache.IsMovable(root) ? root : IntPtr.Zero;
     }
 }
