@@ -351,26 +351,37 @@ public sealed class Simulation
             return;
         }
 
-        int x = (int)Math.Round(body.Rect.Left);
-        int y = (int)Math.Round(body.Rect.Top);
+        double left = body.Rect.Left;
+        double top = body.Rect.Top;
+        if (!double.IsFinite(left) || !double.IsFinite(top))
+        {
+            // Recover from a non-finite state instead of casting NaN/infinity to int.
+            left = bounds.Left;
+            top = bounds.Top;
+            body.Rect = body.Rect.WithPosition(left, top);
+            body.Velocity = Vec2.Zero;
+        }
 
         // Hard guarantee: in wall mode a window is never parked outside the virtual desktop.
-        // ScreenPortal needs positions beyond the edges (the window is on its way through the
-        // seam), so it skips the clamp unless the window is wider or taller than the whole
-        // desktop and therefore cannot wrap along that axis.
+        // ScreenPortal keeps positions bounded around the seam, and skips the clamp unless the
+        // window is wider or taller than the whole desktop and therefore cannot wrap along that
+        // axis. Clamp in double space before rounding so the int conversion can never overflow.
         if (!portal || body.Rect.Width > bounds.Width)
         {
-            int minX = (int)bounds.Left;
-            int maxX = Math.Max(minX, (int)(bounds.Right - body.Rect.Width));
-            x = Math.Clamp(x, minX, maxX);
+            double minX = bounds.Left;
+            double maxX = Math.Max(minX, bounds.Right - body.Rect.Width);
+            left = Math.Clamp(left, minX, maxX);
         }
 
         if (!portal || body.Rect.Height > bounds.Height)
         {
-            int minY = (int)bounds.Top;
-            int maxY = Math.Max(minY, (int)(bounds.Bottom - body.Rect.Height));
-            y = Math.Clamp(y, minY, maxY);
+            double minY = bounds.Top;
+            double maxY = Math.Max(minY, bounds.Bottom - body.Rect.Height);
+            top = Math.Clamp(top, minY, maxY);
         }
+
+        int x = RoundToInt(left);
+        int y = RoundToInt(top);
 
         if (x == body.AppliedX && y == body.AppliedY)
         {
@@ -392,6 +403,28 @@ public sealed class Simulation
 
         body.AppliedX = x;
         body.AppliedY = y;
+    }
+
+    /// <summary>Rounds to a window coordinate, saturating instead of overflowing the int range.</summary>
+    private static int RoundToInt(double value)
+    {
+        if (!double.IsFinite(value))
+        {
+            return 0;
+        }
+
+        double rounded = Math.Round(value);
+        if (rounded <= int.MinValue)
+        {
+            return int.MinValue + 1;
+        }
+
+        if (rounded >= int.MaxValue)
+        {
+            return int.MaxValue - 1;
+        }
+
+        return (int)rounded;
     }
 
     private void StepBody(Body body, RectD bounds, BouncerSettings settings, double dt)
@@ -432,6 +465,9 @@ public sealed class Simulation
             // Obstacles first, edges last: the edges have the final say about the position.
             ResolveObstacles(body, settings);
             ResolveWalls(body, bounds, settings);
+
+            // A collision or reflection must never leave the velocity above the configured cap.
+            body.Velocity = body.Velocity.ClampedTo(settings.MaxSpeed);
         }
 
         if (IsAtRest(body, settings))
@@ -593,37 +629,63 @@ public sealed class Simulation
     /// </summary>
     private static void WrapAroundDesktop(Body body, RectD bounds)
     {
-        double dx = 0;
-        double dy = 0;
+        double left = body.Rect.Left;
+        double top = body.Rect.Top;
+        bool changed = false;
 
         if (body.Rect.Width <= bounds.Width)
         {
-            if (body.Rect.Left >= bounds.Right)
-            {
-                dx = -(bounds.Width + body.Rect.Width);
-            }
-            else if (body.Rect.Right <= bounds.Left)
-            {
-                dx = bounds.Width + body.Rect.Width;
-            }
+            changed |= NormalizeAxis(ref left, bounds.Left - body.Rect.Width, bounds.Width + body.Rect.Width);
         }
 
         if (body.Rect.Height <= bounds.Height)
         {
-            if (body.Rect.Top >= bounds.Bottom)
-            {
-                dy = -(bounds.Height + body.Rect.Height);
-            }
-            else if (body.Rect.Bottom <= bounds.Top)
-            {
-                dy = bounds.Height + body.Rect.Height;
-            }
+            changed |= NormalizeAxis(ref top, bounds.Top - body.Rect.Height, bounds.Height + body.Rect.Height);
         }
 
-        if (dx != 0 || dy != 0)
+        if (changed)
         {
-            body.Rect = body.Rect.Offset(dx, dy);
+            body.Rect = body.Rect.WithPosition(left, top);
         }
+    }
+
+    /// <summary>
+    /// Maps an axis coordinate onto its torus period <c>[origin, origin + period)</c>. Using
+    /// modulo instead of a single shift keeps the window bounded even when one frame moves it
+    /// across several wrap periods (unlimited speed cap or a very long frame).
+    /// </summary>
+    private static bool NormalizeAxis(ref double value, double origin, double period)
+    {
+        if (!double.IsFinite(value) || !double.IsFinite(origin) || !double.IsFinite(period) || period <= 0)
+        {
+            return false;
+        }
+
+        double offset = value - origin;
+        if (!double.IsFinite(offset))
+        {
+            return false;
+        }
+
+        double wrapped = offset % period;
+        if (wrapped < 0)
+        {
+            wrapped += period;
+        }
+
+        if (wrapped >= period)
+        {
+            wrapped = 0;
+        }
+
+        double normalized = origin + wrapped;
+        if (normalized == value)
+        {
+            return false;
+        }
+
+        value = normalized;
+        return true;
     }
 
     private static RectD ClampInto(RectD rect, RectD bounds)
@@ -790,10 +852,10 @@ public sealed class Simulation
             newVn1 = ((m1 - e * m2) * vn1 + (1 + e) * m2 * vn2) / (m1 + m2);
             double newVn2 = ((m2 - e * m1) * vn2 + (1 + e) * m1 * vn1) / (m1 + m2);
 
-            other.Velocity = tangent2 + normal * newVn2;
+            other.Velocity = (tangent2 + normal * newVn2).ClampedTo(settings.MaxSpeed);
         }
 
-        body.Velocity = tangent1 + normal * newVn1;
+        body.Velocity = (tangent1 + normal * newVn1).ClampedTo(settings.MaxSpeed);
     }
 
     private Body? FindBody(IntPtr hwnd)

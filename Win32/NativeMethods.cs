@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace WindowBouncer.Win32;
 
@@ -209,7 +210,7 @@ internal static class NativeMethods
     public static extern bool IsZoomed(IntPtr hWnd);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetClassNameW")]
-    public static extern int GetClassName(IntPtr hWnd, IntPtr lpClassName, int nMaxCount);
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
